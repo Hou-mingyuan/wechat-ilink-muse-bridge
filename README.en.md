@@ -25,6 +25,10 @@ a standalone `daemon.py`, and the Muse hook setup used in production.
   <br><em>Real usage screenshots: daily pushes, everyday chat, video sending (sensitive details redacted)</em>
 </p>
 
+## Community adaptations
+
+- [wechat-ilink-grokbot-bridge](https://github.com/JiahaoZhang2001/wechat-ilink-grokbot-bridge) (JiahaoZhang2001) — a Grok Bot adaptation: `ilink.py` untouched, only a driver layer added, waking Grok Bot with signed webhooks
+
 ## Quick deploy inside Muse
 
 Send this sentence to your Muse:
