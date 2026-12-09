@@ -22,6 +22,10 @@
   <br><em>真实使用截图：每日推送、日常对话、发送视频（敏感信息已打码）</em>
 </p>
 
+## 社区改编
+
+- [wechat-ilink-grokbot-bridge](https://github.com/JiahaoZhang2001/wechat-ilink-grokbot-bridge)（JiahaoZhang2001）— Grok Bot 改编版：`ilink.py` 不动，只加 driver 层，用签名 webhook 唤醒 Grok Bot 回复
+
 ## 在 Muse 里快速部署
 
 把这句话发给你的 Muse：

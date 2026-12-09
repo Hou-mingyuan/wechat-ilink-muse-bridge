@@ -25,6 +25,10 @@ Tencent 公式の iLink / ClawBot プロトコル（`ilinkai.weixin.qq.com`）�
   <br><em>実際の使用スクリーンショット：毎日のプッシュ通知、日常のチャット、動画の送信（機密情報は伏せています）</em>
 </p>
 
+## コミュニティによる改編
+
+- [wechat-ilink-grokbot-bridge](https://github.com/JiahaoZhang2001/wechat-ilink-grokbot-bridge)（JiahaoZhang2001）— Grok Bot 向けの改編版：`ilink.py` はそのままに driver 層だけを追加し、署名付き webhook で Grok Bot を起こして返信させる
+
 ## Muse 内でのクイックデプロイ
 
 Muse に次の一文を送ってください。
