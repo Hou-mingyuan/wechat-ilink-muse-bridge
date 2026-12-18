@@ -193,6 +193,23 @@ class HookIntegrationTest(unittest.TestCase):
         with open(os.path.join(self.bridge, "alert-state.json")) as f:
             self.assertIn("err_since", json.load(f))
 
+    def test_owner_config_error_wakes_distinctly(self):
+        # A damaged owner.json is not a network failure: the takeover
+        # path wakes owner_config_failing immediately (no 10-minute
+        # jitter wait), throttles repeats, and reports recovered with
+        # kind=owner_config_error once a poll succeeds (review
+        # 2026-12-10, round 3).
+        calls = self.run_hook("OWNER_CONFIG_ERROR:owner.json unreadable: bad JSON")
+        self.assertIn("WAKE owner_config_failing", calls)
+        self.assertNotIn("WAKE poll_failing", calls)
+        open(self.calls, "w").close()
+        calls = self.run_hook("OWNER_CONFIG_ERROR:owner.json unreadable: bad JSON")
+        self.assertNotIn("WAKE", calls)  # repeat throttled within the hour
+        open(self.calls, "w").close()
+        calls = self.run_hook(EMPTY)
+        self.assertIn("WAKE recovered", calls)
+        self.assertIn("owner_config_error", calls)
+
     def write_warm(self, heartbeat_age=0, until_offset=1800):
         import time
         now = int(time.time())

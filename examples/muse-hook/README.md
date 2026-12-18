@@ -68,6 +68,21 @@
 
 - **共享驱动锁**：本脚本每轮在单实例锁之外，还会非阻塞尝试状态目录下的 `ilink-driver.lock`；拿不到说明 `daemon.py` 在跑，本轮安静退出（不 touch 心跳、不 poll、不 wake）。反过来，`daemon.py` 启动时若本脚本的心跳新鲜也会拒绝启动。先跑起来的驱动赢，后到的让路——“hook 与 daemon 二选一”不再只是一句文档。
 - **两把锁分工不同**：`ilink-watch.lock` 防 hook 自己重叠，`ilink-driver.lock` 防 hook 与 daemon 互抢；两个驱动必须指向同一个状态目录，锁才共享。
+- **Hybrid（`ilink.py daemon` + 本脚本分工）**：hook 调度会被压住的环境可以让 daemon 常驻轮询——daemon 只做轮询、落盘、点亮 typing、提交游标（不唤醒 worker、不回消息），本脚本见 daemon 心跳新鲜（<60 秒）就跳过拉消息、只干唤醒/告警/自检；daemon 死了（锁空闲）本轮自动接管拉消息；daemon 占着锁但心跳过期时只告警 `daemon_stale`、不接管。daemon 的启动门禁只有锁（没有 hook 心跳门禁）。keeper（`ilink-keeper.sh`，由分发器每轮调用）补最后两块：unit 丢了从 home 备份恢复并拉起服务，pending 积压超 60 秒无人认领、且无 warm worker 时经 cron 输出告警。回滚就是停 daemon（`systemctl stop ilink-daemon`）+ 撤分发器，本脚本下一轮自动恢复拉消息。
+- **维护任务分发（`ilink-dispatch.sh`，cron 每 2 分钟）**：桥的 8 个
+  维护定时任务（keeper、pending 看门狗、warm-typing、存活看门狗、
+  提醒巡查、快照、事件合并、chatlog 轮转）并成一个 cron 入口，本脚本
+  只负责“到没到时间、该跑哪个、跑完汇总”，不重写子任务逻辑；到期的
+  动脑任务打印 `DUE:<task>` 由 agent 执行，执行完调
+  `--mark-done <task>` 更新时间戳。单实例 flock 锁与 `--mark-done`
+  共用一把；flock 不可用时明确报错退出，绝不无锁运行。
+- **pending 无人认领看门狗（`ilink-pending-watchdog.sh`，由分发器每 5 分钟调用）**：pending 非空、无人认领（无 processing 文件）、最旧批次
+  落地超 5 分钟时告警 `PENDING_UNCLAIMED`，同一批次首报一次、每小时
+  复报一次；队列排空或有人认领后清状态。损坏的 pending 文件不归它
+  管（hook 会隔离并打 `PENDING_CORRUPT`，`health` 对隔离文件判 BAD）。
+- 这两个脚本不在 `port_from_repo.py` 的覆盖范围里（它只覆盖
+  `ilink.py`）；`update-to` 自 2026-12-16 起覆盖全部 5 个 hook 脚本，
+  改了随 release 走更新即可。
 
 脚本里的路径已参数化（`ILINK_DATA_DIR`、`ILINK_HOOK_STATE_DIR`、`ILINK_CLIENT`；
 状态目录旧变量名 `ILINK_HOOK_STATE` 仍兼容，默认值与 `ilink.py health` 一致），

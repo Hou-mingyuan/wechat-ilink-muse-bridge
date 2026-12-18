@@ -143,10 +143,12 @@ class SmokeTest(unittest.TestCase):
         with api_m as api_mock, pro_m, media_m:
             code, out = run_smoke()
         self.assertEqual(code, 1)
-        self.assertIn("SMOKE login: SKIP", out)
+        # No owner -> no context_token for the probe: WARN, not SKIP
+        # (review 2026-12-15, round 4, M-27).
+        self.assertIn("SMOKE login: WARN", out)
         self.assertIn("SMOKE send: FAIL", out)
         self.assertIn("SMOKE media: SKIP", out)
-        self.assertIn("SMOKE_FAILED: send", out)
+        self.assertIn("SMOKE_FAILED: receive, send", out)
         api_mock.assert_not_called()
 
     def test_ledger_corrupt_is_chain_failure(self):

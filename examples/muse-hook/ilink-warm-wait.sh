@@ -23,6 +23,9 @@
 #      ILINK_WARM_IDLE (default 180), ILINK_WARM_TOTAL (default 1800),
 #      ILINK_WARM_POLL (default 5).
 set -uo pipefail
+# M-04 (same as ilink-watch.sh): the warm marker is written via a
+# tmp file + mv, so the umask decides its mode — 077 keeps it 0600.
+umask 077
 
 STATE_DIR=${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$HOME/hooks/state}}
 WARM=$STATE_DIR/ilink-warm.json

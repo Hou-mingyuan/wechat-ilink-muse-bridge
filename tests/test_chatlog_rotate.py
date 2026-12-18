@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 DATA_DIR = tempfile.mkdtemp(prefix="ilink-test-rotate-")
@@ -74,6 +75,46 @@ class RotateChatlogTests(unittest.TestCase):
         self.assertIn("no date prefix line", rest)
         self.assertNotIn("old january", rest)
         self.assertNotIn("old february", rest)
+
+    def test_crash_between_append_and_replace_is_idempotent(self):
+        # Simulate a crash after the archive append but before the
+        # chatlog replace: the retry must not duplicate lines
+        # (review 2026-12-10, P2 — the old append-then-replace
+        # archived the same lines twice on retry).
+        with open(self.chatlog, "w") as f:
+            f.write("[2000-01-05 10:00] 用户：old january\n")
+            f.write("[2000-01-06 10:00] 用户：second line\n")
+        real_replace = os.replace
+
+        def flaky_replace(src, dst):
+            if dst == self.chatlog:
+                raise OSError("crash")
+            return real_replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=flaky_replace):
+            rc, out = self._run()
+        self.assertEqual(rc, 1)
+        self.assertIn("ROTATE_FAILED", out)
+        # The archive got the lines; the chatlog is untouched.
+        archive = os.path.join(DATA_DIR, "chatlog-2000-01.md")
+        self.assertEqual(self._read(archive).count("old january"), 1)
+        self.assertIn("old january", self._read(self.chatlog))
+        rc, out = self._run()
+        self.assertEqual(rc, 0)
+        self.assertIn("ROTATE_OK", out)
+        self.assertEqual(self._read(archive).count("old january"), 1)
+        self.assertEqual(self._read(archive).count("second line"), 1)
+        self.assertNotIn("old january", self._read(self.chatlog))
+
+    def test_genuine_duplicate_lines_archive_twice(self):
+        line = "[2000-01-05 10:00] 用户：same line\n"
+        with open(self.chatlog, "w") as f:
+            f.write(line)
+            f.write(line)
+        rc, out = self._run()
+        self.assertEqual(rc, 0)
+        archive = os.path.join(DATA_DIR, "chatlog-2000-01.md")
+        self.assertEqual(self._read(archive).count("same line"), 2)
 
     def test_second_run_is_nothing(self):
         today = time.strftime("%Y-%m-%d", time.localtime())

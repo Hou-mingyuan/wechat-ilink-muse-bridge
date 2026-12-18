@@ -31,6 +31,11 @@ from unittest import mock
 # Import ilink.py from the repo root, with an isolated data dir so the
 # downloaded media land in a temp folder.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+# Fix4 M-01: the mock CDN serves from loopback, which the URL
+# allowlist rejects by default. This test-only flag lets loopback
+# URLs through so the mock CDN can run; it must never be set in a
+# real deployment.
+os.environ["ILINK_MEDIA_URL_ALLOW_LOOPBACK"] = "1"
 os.environ["ILINK_DATA_DIR"] = tempfile.mkdtemp(prefix="ilink-test-data-")
 import ilink  # noqa: E402
 
@@ -73,6 +78,17 @@ class MockCDN:
                         )
                     else:
                         self._send_truncated(piece, len(data), 200, {})
+                    return
+                if outer.mode == "drop_then_ignore_range":
+                    # First request is cut mid-transfer; every later
+                    # request ignores Range and re-sends the full body
+                    # with 200 (H-10: held + full > cap, full <= cap).
+                    # Checked before the proper-resume branch: a
+                    # Range-ignoring server must NOT get a 206 here.
+                    if len(outer.requests) == 1:
+                        self._send_truncated(data[: outer.cut], len(data), 200, {})
+                    else:
+                        self._send(200, data, {})
                     return
                 if rng:  # proper resume
                     chunk = data[start:]
@@ -148,9 +164,9 @@ class MediaDownloadTest(unittest.TestCase):
 
     def _download(self, mode):
         with MockCDN(self.ciphertext, mode) as cdn:
-            path = ilink.download_media_item(self._item(cdn.url), 2)
+            path, code = ilink.download_media_item(self._item(cdn.url), 2)
             requests = list(cdn.requests)
-        self.assertIsNotNone(path, f"download failed in mode={mode}")
+        self.assertIsNotNone(path, f"download failed in mode={mode}: {code}")
         with open(path, "rb") as f:
             got = f.read()
         os.unlink(path)
@@ -170,13 +186,26 @@ class MediaDownloadTest(unittest.TestCase):
         self.assertEqual(requests[1], f"bytes={cut}-")
 
     def test_server_ignoring_range_still_works(self):
-        got, _requests = self._download("ignore_range")
+        # H-10: the old ignore_range test used a small file, so it
+        # never hit the branch where held + full > MEDIA_MAX_BYTES
+        # but full alone fits. Here the first response is cut at
+        # 40%, then the server ignores Range and re-sends the full
+        # body with 200; with the cap squeezed between full and
+        # held+full, the old limit (MAX - held) would kill a legal
+        # file as "too large".
+        old_cap = ilink.MEDIA_MAX_BYTES
+        ilink.MEDIA_MAX_BYTES = int(len(self.ciphertext) * 1.2)
+        try:
+            got, _requests = self._download("drop_then_ignore_range")
+        finally:
+            ilink.MEDIA_MAX_BYTES = old_cap
         self.assertEqual(got, self.plaintext)
 
     def test_permanent_truncation_gives_up(self):
         with MockCDN(self.ciphertext, "always_truncate") as cdn:
-            path = ilink.download_media_item(self._item(cdn.url), 2)
+            path, code = ilink.download_media_item(self._item(cdn.url), 2)
         self.assertIsNone(path)  # never writes a corrupt file
+        self.assertEqual(code, "incomplete")
 
 
 class AesKeyParsingTest(unittest.TestCase):

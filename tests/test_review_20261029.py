@@ -302,7 +302,9 @@ class VersionNotifyConcurrencyTest(Review29Test):
             json.dump({"owner-1": {"context_token": "ctx"}}, f)
         sends = []
 
-        def fake_proactive(owner, text):
+        def fake_proactive(owner, text, key=None):
+            # _do_version_notify now passes a deterministic key
+            # (round 4, M-14); accept it here.
             time.sleep(0.2)  # force overlap if the lock were missing
             sends.append(owner)
             return 0
@@ -407,8 +409,11 @@ class UpdateToReviewTest(Review29Test):
             self.assertIn('VERSION = "1.3.0"', f.read())
 
     def test_agents_download_failure_warns_but_updates(self):
+        # The release notes must carry a valid hash (mandatory since
+        # round 3); the agents file itself still fails to download.
+        digest = hashlib.sha256(self.NEW_ILINK.encode()).hexdigest()
         code, out = self._run_update(
-            "", ["ilink.py", "AGENTS.md"], None)
+            f"ilink.py sha256: {digest}", ["ilink.py", "AGENTS.md"], None)
         self.assertEqual(code, 0, out)
         self.assertIn("CONTRACT:AGENTS.md:download-failed", out)
         self.assertFalse(os.path.exists(os.path.join(DATA_DIR, "AGENTS.md.new")))
@@ -424,22 +429,23 @@ class MediaCapTest(Review29Test):
         self.addCleanup(setattr, ilink, "MEDIA_MAX_BYTES", self._old_cap)
         key = base64.b64encode(b"\x00" * 16).decode("ascii")
         self.item = {"image_item": {"media": {
-            "aes_key": key, "full_url": "https://example.invalid/x"}}}
+            "aes_key": key, "full_url": "https://cdn.qpic.cn/x"}}}
 
     def test_declared_total_above_cap_refused(self):
         with mock.patch.object(ilink, "_http_get_range",
                                return_value=(200, b"x" * 10, 101, True)):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
-                result = ilink.download_media_item(self.item, 2)
+                result, code = ilink.download_media_item(self.item, 2)
         self.assertIsNone(result)
+        self.assertEqual(code, "too_large")
         self.assertIn("too large", err.getvalue())
 
     def test_lying_server_accumulation_capped(self):
         # total omitted, but 206 chunks keep appending past the cap.
         calls = {"n": 0}
 
-        def fake_range(url, start=0, timeout=60):
+        def fake_range(url, start=0, timeout=60, limit=None, on_progress=None):
             calls["n"] += 1
             return (206, b"x" * 60, None, calls["n"] >= 2)
 
@@ -448,8 +454,9 @@ class MediaCapTest(Review29Test):
                 mock.patch.object(ilink.time, "sleep", return_value=None):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
-                result = ilink.download_media_item(self.item, 2)
+                result, code = ilink.download_media_item(self.item, 2)
         self.assertIsNone(result)
+        self.assertEqual(code, "too_large")
         self.assertIn("too large", err.getvalue())
 
     def test_under_cap_download_still_works(self):
@@ -458,8 +465,9 @@ class MediaCapTest(Review29Test):
         with mock.patch.object(ilink, "_http_get_range",
                                return_value=(200, ciphertext,
                                              len(ciphertext), True)):
-            path = ilink.download_media_item(self.item, 2)
+            path, code = ilink.download_media_item(self.item, 2)
         self.assertIsNotNone(path)
+        self.assertIsNone(code)
         with open(path, "rb") as f:
             self.assertEqual(f.read(), plaintext)
 
@@ -486,18 +494,24 @@ class StatsCorruptTest(Review29Test):
 
 class HealthTailTest(Review29Test):
     def test_huge_poll_log_reports_last_line(self):
+        # Fix4 L-30: health must NOT print the raw tail line (it can
+        # carry message text) — only the error type + timestamp.
+        # The huge-log part still matters: only the tail is read.
         with open(ilink.SESSION_FILE, "w") as f:
             json.dump({"bot_token": "tok",
                        "login_at": int(time.time()) - 60}, f)
         with open(os.path.join(DATA_DIR, "poll.log"), "w") as f:
             for i in range(5000):
                 f.write(f"filler line {i} padding padding padding\n")
-            f.write("POLL_LAST_LINE_MARKER\n")
+            f.write("[2026-12-15 10:00:00] POLL_ERROR: "
+                    "POLL_LAST_LINE_MARKER\n")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = ilink.cmd_health(offline=True)
         self.assertEqual(code, 0)
-        self.assertIn("POLL_LAST_LINE_MARKER", buf.getvalue())
+        self.assertNotIn("POLL_LAST_LINE_MARKER", buf.getvalue())
+        self.assertIn("poll: last error POLL_ERROR at 2026-12-15 10:00:00",
+                      buf.getvalue())
 
 
 class DaemonBackoffTest(Review29Test):
@@ -510,23 +524,34 @@ class DaemonBackoffTest(Review29Test):
                 raise KeyboardInterrupt
 
         commits = []
-        with mock.patch.object(daemon, "poll_once",
-                               return_value=("ok", [{"message_id": 1}],
-                                             {"cursor": "C", "ids": ["1"]})), \
-                mock.patch.object(daemon, "collect_burst",
-                                  side_effect=lambda m, c: (m, c)), \
-                mock.patch.object(daemon, "handle_burst",
-                                  side_effect=RuntimeError("boom")), \
-                mock.patch.object(daemon, "commit_batch",
-                                  side_effect=lambda c: commits.append(c)), \
-                mock.patch.object(daemon.time, "sleep",
-                                  side_effect=fake_sleep), \
-                mock.patch.object(sys, "argv", ["daemon.py"]):
-            out, err = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(out), \
-                    contextlib.redirect_stderr(err):
-                with self.assertRaises(KeyboardInterrupt):
-                    daemon.main()
+        try:
+            with mock.patch.object(daemon, "poll_once",
+                                   return_value=("ok", [{"message_id": 1}],
+                                                 {"cursor": "C", "ids": ["1"]})), \
+                    mock.patch.object(daemon, "collect_burst",
+                                      side_effect=lambda m, c: (m, c)), \
+                    mock.patch.object(daemon, "handle_burst",
+                                      side_effect=RuntimeError("boom")), \
+                    mock.patch.object(daemon, "commit_batch",
+                                      side_effect=lambda c: commits.append(c)), \
+                    mock.patch.object(daemon.time, "sleep",
+                                      side_effect=fake_sleep), \
+                    mock.patch.object(sys, "argv", ["daemon.py"]):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), \
+                        contextlib.redirect_stderr(err):
+                    with self.assertRaises(KeyboardInterrupt):
+                        daemon.main()
+        finally:
+            # L-29: daemon.main() keeps the driver lock in the
+            # module-global _driver_lock for its lifetime; the test
+            # stops it with KeyboardInterrupt, so close the handle
+            # here or the suite leaks an unclosed
+            # ilink-driver.lock (ResourceWarning at GC).
+            lock = getattr(daemon, "_driver_lock", None)
+            if lock is not None:
+                lock.close()
+                daemon._driver_lock = None
         self.assertEqual(delays, [2, 4, 8, 16, 32, 60])
         self.assertEqual(out.getvalue().count("HANDLE_FAILING"), 1)
         self.assertEqual(commits, [])

@@ -21,6 +21,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 DATA_DIR = tempfile.mkdtemp(prefix="ilink-test-update-")
@@ -34,17 +35,25 @@ OLD_SH = "#!/usr/bin/env bash\necho old\n"
 NEW_SH = "#!/usr/bin/env bash\necho new\n"
 
 RAW = {"ilink.py": NEW_ILINK, "watch": NEW_SH, "warm": NEW_SH,
+       "dispatch": NEW_SH, "keeper": NEW_SH, "watchdog": NEW_SH,
        "agents": "# new contract\n"}
 COMPARE = {"files": [{"filename": "ilink.py"}]}
-# L12: release notes body used by the optional sha256 check. Default
-# carries no hash, so updates proceed with a warning (as before).
-RELEASE_NOTES = {"body": ""}
+# L12: release notes body used by the sha256 check. Default is None,
+# meaning the fake release publishes the hash of whatever the fake
+# server serves (like a real release cut with the AGENTS.md publisher
+# note). A test that wants the no-hash / wrong-hash path sets
+# RELEASE_NOTES["body"] explicitly and restores it after.
+RELEASE_NOTES = {"body": None}
 
 
 def fake_get_json(url):
     if "compare" in url:
         return COMPARE
     if "/releases/tags/" in url:
+        if RELEASE_NOTES.get("body") is None:
+            digest = hashlib.sha256(
+                (RAW["ilink.py"] or "").encode("utf-8")).hexdigest()
+            return {"body": f"ilink.py sha256: {digest}"}
         return RELEASE_NOTES
     raise AssertionError(f"unexpected json url: {url}")
 
@@ -56,6 +65,12 @@ def fake_get_text(url):
         return RAW["watch"]
     if url.endswith("examples/muse-hook/ilink-warm-wait.sh"):
         return RAW["warm"]
+    if url.endswith("examples/muse-hook/ilink-dispatch.sh"):
+        return RAW["dispatch"]
+    if url.endswith("examples/muse-hook/ilink-keeper.sh"):
+        return RAW["keeper"]
+    if url.endswith("examples/muse-hook/ilink-pending-watchdog.sh"):
+        return RAW["watchdog"]
     if url.endswith("/AGENTS.md"):
         return RAW["agents"]
     raise AssertionError(f"unexpected text url: {url}")
@@ -73,6 +88,8 @@ class UpdateToTest(unittest.TestCase):
         ilink.BRIDGE = DATA_DIR
         ilink.VERSION = "1.2.0"
         ilink.UPDATE_OFFER_FILE = os.path.join(DATA_DIR, "update_offer.json")
+        ilink.UPDATE_MANIFEST_FILE = os.path.join(DATA_DIR,
+                                                  "update_manifest.json")
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):
@@ -93,6 +110,9 @@ class UpdateToTest(unittest.TestCase):
         RAW["ilink.py"] = NEW_ILINK
         RAW["watch"] = NEW_SH
         RAW["warm"] = NEW_SH
+        RAW["dispatch"] = NEW_SH
+        RAW["keeper"] = NEW_SH
+        RAW["watchdog"] = NEW_SH
         RAW["agents"] = "# new contract\n"
         COMPARE["files"] = [{"filename": "ilink.py"}]
 
@@ -103,6 +123,43 @@ class UpdateToTest(unittest.TestCase):
     def read(self, path):
         with open(path) as f:
             return f.read()
+
+    def test_swap_restore_failure_reports_incomplete(self):
+        # Post-swap verification fails AND the restore of the backup
+        # fails too: the output must say ROLLBACK_INCOMPLETE, never
+        # ROLLED_BACK (review 2026-12-10, P2 — the old code swallowed
+        # the restore error with `except OSError: pass`).
+        real_replace = os.replace
+        calls = {"n": 0}
+        orig_verify = ilink._verify_python_source
+
+        def flaky_verify(src):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                return "boom"
+            return orig_verify(src)
+
+        def flaky_replace(src, dst):
+            # Fail only the restore itself (src IS the backup file):
+            # phase 2 now writes the backup via _atomic_write, whose
+            # tmp name is "<backup>.tmp-<pid>-<tid>" — matching on
+            # ".bak-" would also break the backup write itself
+            # (review 2026-12-15 fix4, H-11).
+            if src.endswith(".bak-v1.3.0"):
+                raise OSError("disk gone")
+            return real_replace(src, dst)
+
+        ilink._verify_python_source = flaky_verify
+        try:
+            with mock.patch.object(os, "replace",
+                                   side_effect=flaky_replace):
+                code, out = run_update("v1.3.0", script_path=self.script)
+        finally:
+            ilink._verify_python_source = orig_verify
+        self.assertEqual(code, 1)
+        self.assertIn("UPDATE_FAILED:swap", out)
+        self.assertIn("ROLLBACK_INCOMPLETE", out)
+        self.assertNotIn("ROLLED_BACK", out)
 
     def test_ilink_only_update(self):
         with open(ilink.UPDATE_OFFER_FILE, "w") as f:
@@ -138,6 +195,33 @@ class UpdateToTest(unittest.TestCase):
         code, out = run_update("v1.3.0", script_path=self.script)
         self.assertEqual(code, 1)
         self.assertIn("UPDATE_FAILED:verify", out)
+        self.assertEqual(self.read(self.script), OLD_ILINK)
+        self.assertFalse(os.path.exists(self.script + ".bak-v1.3.0"))
+
+    def test_missing_hash_refuses_update(self):
+        # The sha256 check is mandatory since round 3: a release
+        # without a published hash refuses to install, replacing
+        # nothing (the old code only warned and installed unverified).
+        old_body = RELEASE_NOTES["body"]
+        RELEASE_NOTES["body"] = ""
+        try:
+            code, out = run_update("v1.3.0", script_path=self.script)
+        finally:
+            RELEASE_NOTES["body"] = old_body
+        self.assertEqual(code, 1)
+        self.assertIn("UPDATE_FAILED:verify:hash_missing", out)
+        self.assertEqual(self.read(self.script), OLD_ILINK)
+        self.assertFalse(os.path.exists(self.script + ".bak-v1.3.0"))
+
+    def test_wrong_hash_refuses_update(self):
+        old_body = RELEASE_NOTES["body"]
+        RELEASE_NOTES["body"] = "ilink.py sha256: " + "0" * 64
+        try:
+            code, out = run_update("v1.3.0", script_path=self.script)
+        finally:
+            RELEASE_NOTES["body"] = old_body
+        self.assertEqual(code, 1)
+        self.assertIn("UPDATE_FAILED:verify:hash_mismatch", out)
         self.assertEqual(self.read(self.script), OLD_ILINK)
         self.assertFalse(os.path.exists(self.script + ".bak-v1.3.0"))
 
@@ -190,6 +274,64 @@ class UpdateToTest(unittest.TestCase):
         self.assertEqual(
             self.read(os.path.join(self.hook_dir, "ilink-watch.sh")), OLD_SH)
 
+    def test_dispatcher_scripts_updated(self):
+        # 2026-12-16: the dispatcher, keeper and pending-watchdog
+        # scripts joined HOOK_SCRIPT_FILES, so update-to replaces
+        # them like watch/warm-wait when the release changed them
+        # (backups kept as .bak-<tag>, same as the other scripts).
+        COMPARE["files"] = [
+            {"filename": "ilink.py"},
+            {"filename": "examples/muse-hook/ilink-dispatch.sh"},
+            {"filename": "examples/muse-hook/ilink-keeper.sh"},
+            {"filename": "examples/muse-hook/ilink-pending-watchdog.sh"}]
+        for name in ("ilink-dispatch.sh", "ilink-keeper.sh",
+                     "ilink-pending-watchdog.sh"):
+            with open(os.path.join(self.hook_dir, name), "w") as f:
+                f.write(OLD_SH)
+        code, out = run_update("v1.3.0", script_path=self.script,
+                               hook_dir=self.hook_dir)
+        self.assertEqual(code, 0)
+        for name in ("ilink-dispatch.sh", "ilink-keeper.sh",
+                     "ilink-pending-watchdog.sh"):
+            self.assertIn(f"UPDATED:{name}", out)
+            self.assertEqual(
+                self.read(os.path.join(self.hook_dir, name)), NEW_SH)
+            self.assertEqual(
+                self.read(os.path.join(self.hook_dir,
+                                       name + ".bak-v1.3.0")),
+                OLD_SH)
+
+    def test_dispatcher_script_missing_skipped(self):
+        # A deployed hook dir without the dispatcher script yet (an
+        # old deployment, pre-dispatcher): the missing script is
+        # skipped with a note and the rest still update.
+        COMPARE["files"] = [{"filename": "ilink.py"},
+                            {"filename": "examples/muse-hook/ilink-dispatch.sh"},
+                            {"filename": "examples/muse-hook/ilink-watch.sh"}]
+        code, out = run_update("v1.3.0", script_path=self.script,
+                               hook_dir=self.hook_dir)
+        self.assertEqual(code, 0)
+        self.assertIn("SKIPPED:ilink-dispatch.sh:missing", out)
+        self.assertIn("UPDATED:ilink-watch.sh", out)
+        self.assertEqual(self.read(self.script), NEW_ILINK)
+
+    def test_dispatcher_script_verify_failure_replaces_nothing(self):
+        COMPARE["files"] = [{"filename": "ilink.py"},
+                            {"filename": "examples/muse-hook/ilink-dispatch.sh"}]
+        with open(os.path.join(self.hook_dir, "ilink-dispatch.sh"),
+                  "w") as f:
+            f.write(OLD_SH)
+        RAW["dispatch"] = "if [\n"
+        code, out = run_update("v1.3.0", script_path=self.script,
+                               hook_dir=self.hook_dir)
+        self.assertEqual(code, 1)
+        self.assertIn("UPDATE_FAILED:verify", out)
+        # Two-phase: the good ilink.py is NOT swapped either.
+        self.assertEqual(self.read(self.script), OLD_ILINK)
+        self.assertEqual(
+            self.read(os.path.join(self.hook_dir, "ilink-dispatch.sh")),
+            OLD_SH)
+
     def test_contract_downloaded_not_applied(self):
         COMPARE["files"] = [{"filename": "ilink.py"},
                             {"filename": "AGENTS.md"}]
@@ -201,13 +343,29 @@ class UpdateToTest(unittest.TestCase):
             "# new contract\n")
 
     def test_compare_unavailable(self):
-        ilink._github_get_json = lambda url: None
+        # Only the compare endpoint is down: the release notes (and
+        # their sha256) still come through, so the update proceeds.
+        # But the contract status is now UNKNOWN, not silently
+        # skipped: the direct AGENTS.md diff cannot run either
+        # (there is no local AGENTS.md next to the temp script), so
+        # the success message must carry the contract-unknown
+        # warning (review 2026-12-15, M-37 — the old expectation
+        # "update proceeds, only COMPARE:unavailable is printed"
+        # is replaced by this).
+        def fake_json_compare_down(url):
+            if "compare" in url:
+                return None
+            return fake_get_json(url)
+
+        ilink._github_get_json = fake_json_compare_down
         code, out = run_update("v1.3.0", script_path=self.script,
                                hook_dir=self.hook_dir)
         self.assertEqual(code, 0)
         self.assertIn("UPDATED:ilink.py", out)
         self.assertIn("COMPARE:unavailable", out)
         self.assertIn("SKIPPED:hook-scripts:compare-unavailable", out)
+        self.assertIn("CONTRACT:unknown", out)
+        self.assertIn("WARNING:contract-unknown", out)
         self.assertEqual(
             self.read(os.path.join(self.hook_dir, "ilink-watch.sh")), OLD_SH)
 
@@ -221,9 +379,16 @@ class UpdateToTest(unittest.TestCase):
 
     def test_swap_failure_rolls_back(self):
         real_replace = os.replace
+        calls = {"n": 0}
 
         def flaky_replace(src, dst):
-            if ".tmp-update-" in src:
+            # Phase 2 now swaps via _atomic_write (tmp names are
+            # "<target>.tmp-<pid>-<tid>", not "<target>.tmp-update-"
+            # — review 2026-12-15 fix4, H-11). The first replace is
+            # the backup write, the second is the target swap: fail
+            # that one so the restore path is exercised.
+            calls["n"] += 1
+            if calls["n"] == 2:
                 raise OSError("injected swap failure")
             return real_replace(src, dst)
         os.replace = flaky_replace
@@ -297,8 +462,26 @@ class UpdateToTest(unittest.TestCase):
         self.assertEqual(self.read(self.script), self.EXPECTED_PRESERVED)
 
     def test_bridge_unparseable_old_file_no_preserve(self):
+        # The old file textually assigns BRIDGE but does not parse,
+        # so the override cannot be extracted safely: fail closed
+        # (review 2026-12-15, M-38) instead of silently installing
+        # the repo default over an unknown override. The old
+        # expectation ("install as-is") is replaced by this.
         with open(self.script, "w") as f:
             f.write('BRIDGE = os.path.expanduser("~/x")\ndef broken(:\n')
+        RAW["ilink.py"] = self.NEW_WITH_DEFAULT
+        code, out = run_update("v1.3.0", script_path=self.script)
+        self.assertEqual(code, 1)
+        self.assertIn("UPDATE_FAILED:verify:bridge_unparseable", out)
+        self.assertEqual(
+            self.read(self.script),
+            'BRIDGE = os.path.expanduser("~/x")\ndef broken(:\n')
+
+    def test_bridge_unparseable_old_file_without_bridge_installs(self):
+        # No BRIDGE assignment at all in the unparseable old file:
+        # nothing to preserve, install proceeds as before.
+        with open(self.script, "w") as f:
+            f.write('X = 1\ndef broken(:\n')
         RAW["ilink.py"] = self.NEW_WITH_DEFAULT
         code, out = run_update("v1.3.0", script_path=self.script)
         self.assertEqual(code, 0)

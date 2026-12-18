@@ -137,12 +137,15 @@ class PollCommitTest(unittest.TestCase):
         self.assertEqual(ilink.load_seen(), ["4242"])
 
     def test_commit_crash_after_seen_keeps_seen_not_cursor(self):
-        # Fault injection: the process dies saving the session (the
-        # cursor write) AFTER mark_seen has persisted. The write order
+        # Fault injection: saving the session (the cursor write) fails
+        # with OSError AFTER mark_seen has persisted. The write order
         # (seen first, cursor second) must leave the ids recorded and
         # the cursor un-advanced, so a redelivery is deduped instead of
         # answered twice; re-running the same commit then fills in the
-        # cursor with no other side effect (idempotent).
+        # cursor with no other side effect (idempotent). Fix4 H-05:
+        # the OSError is now a clean COMMIT_ERROR, not a crash — the
+        # commit returns (False, "COMMIT_ERROR:cursor_not_persisted")
+        # and cmd_commit exits 1 with that line.
         out = run_poll()
         orig_save = ilink.save_session
 
@@ -151,10 +154,18 @@ class PollCommitTest(unittest.TestCase):
 
         ilink.save_session = boom
         try:
-            with self.assertRaises(OSError):
-                run_commit_allowing_crash(out["commit"])
+            buf = io.StringIO()
+            old_stdin = sys.stdin
+            sys.stdin = io.StringIO(json.dumps(out["commit"]))
+            try:
+                with contextlib.redirect_stdout(buf):
+                    code = ilink.cmd_commit()
+            finally:
+                sys.stdin = old_stdin
         finally:
             ilink.save_session = orig_save
+        self.assertEqual(code, 1)
+        self.assertIn("COMMIT_ERROR:cursor_not_persisted", buf.getvalue())
         self.assertEqual(ilink.load_seen(), ["4242"])
         self.assertEqual(self.session_cursor(), "BUF-1")
         run_commit(out["commit"])

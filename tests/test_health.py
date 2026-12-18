@@ -86,12 +86,46 @@ class HealthTest(unittest.TestCase):
         self.assertIn("not logged in", out)
         self.assertIn("verdict: BAD", out)
 
-    def test_fresh_session_is_ok(self):
+    def test_fresh_session_offline_skip_stays_ok(self):
+        # --offline is the operator's explicit request to skip the
+        # live probe, so it stays OK. This used to be named
+        # test_fresh_session_is_ok and enshrined "probe skipped ->
+        # OK" as the normal case; the ONLINE no-ctx skip is now a
+        # warning (exit 1) instead — see
+        # test_fix4_observability.HealthFix4Test.
+        # (review 2026-12-15, round 4, H-03.)
         write_session(bot_token="tok", login_at=int(time.time()) - 3600)
         code, out = run_health()
         self.assertEqual(code, 0)
         self.assertIn("probe: skipped (--offline)", out)
         self.assertIn("verdict: OK", out)
+
+    def test_commit_pending_fresh_warns(self):
+        # A staged commit payload means the daemon could not land the
+        # last cursor advance: health must say WARNINGS even though
+        # the session is fresh (review 2026-12-10, round 2).
+        write_session(bot_token="tok", login_at=int(time.time()) - 3600)
+        staging = os.path.join(STATE_DIR, "ilink-commit-pending.json")
+        with open(staging, "w") as f:
+            json.dump({"cursor": "BUF-9", "ids": [4242]}, f)
+        code, out = run_health()
+        self.assertEqual(code, 1)
+        self.assertIn("commit pending", out)
+        self.assertIn("verdict: WARNINGS", out)
+
+    def test_commit_pending_stale_is_bad(self):
+        # Same payload, older than COMMIT_PENDING_STALE_SECS: the
+        # daemon has been stuck on it for a while, so it is BAD.
+        write_session(bot_token="tok", login_at=int(time.time()) - 3600)
+        staging = os.path.join(STATE_DIR, "ilink-commit-pending.json")
+        with open(staging, "w") as f:
+            json.dump({"cursor": "BUF-9", "ids": [4242]}, f)
+        old = time.time() - (ilink.COMMIT_PENDING_STALE_SECS + 60)
+        os.utime(staging, (old, old))
+        code, out = run_health()
+        self.assertEqual(code, 2)
+        self.assertIn("commit pending", out)
+        self.assertIn("verdict: BAD", out)
 
     def test_state_dir_legacy_env_alias(self):
         # health and the example hook once disagreed on the state dir

@@ -75,6 +75,20 @@ WeChat user ──message──> iLink server
   output is treated as a poll failure (a hard crash enters the alert
   state machine instead of masquerading as "no new messages").
 
+- **Hybrid (`ilink.py daemon` + this script, split roles)**: where hook
+  scheduling gets throttled, a resident daemon can own polling — it
+  only polls, lands batches, lights typing and commits the cursor
+  (never wakes the worker, never replies). This script skips polling
+  while the daemon heartbeat is fresh (<60s) and only does
+  wake/alert/self-check; it takes over polling for a round when the
+  driver lock is free (daemon dead), and only alerts `daemon_stale`
+  (hourly) when the lock is held but the heartbeat is stale. The
+  keeper (`ilink-keeper.sh`, called every round by the dispatcher) restores a
+  missing unit from the home backup and alerts when a batch sits
+  unclaimed over 60 seconds. Rollback is just
+  `systemctl stop ilink-daemon` + remove the dispatcher — this
+  script resumes polling on its next run.
+
 Paths in the script are parameterized (`ILINK_DATA_DIR`, `ILINK_HOOK_STATE_DIR`,
 `ILINK_CLIENT`; the legacy state-dir name `ILINK_HOOK_STATE` still works, and
 the default matches `ilink.py health`). `$HATCH_HOOK_RUNTIME` is provided by the Muse hook runtime;

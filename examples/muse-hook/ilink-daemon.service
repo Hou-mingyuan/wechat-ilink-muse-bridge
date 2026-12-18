@@ -1,0 +1,50 @@
+# iLink hybrid poll daemon — systemd unit template.
+#
+# Copy to /etc/systemd/system/ilink-daemon.service and edit the three
+# paths (WorkingDirectory, ILINK_DATA_DIR, ilink.py path) to match your
+# deployment, then:
+#   systemctl daemon-reload && systemctl enable --now ilink-daemon
+#
+# Keep a copy of the edited file next to the bridge data dir
+# (~/workspace/wechat-bridge/ilink-daemon.service in the production
+# setup): /etc does not survive a VM replacement, and the keeper
+# (ilink-keeper.sh, every 2 minutes) restores the unit from that home
+# backup. Restart=always brings the daemon back ~5 seconds after a
+# crash; the keeper covers a wiped /etc.
+#
+# The daemon holds $STATE_DIR/ilink-driver.lock while alive; the hook
+# yields polling to it and takes over only when the lock is free.
+# Stop the daemon with `systemctl stop ilink-daemon` — the hook's next
+# run resumes polling on its own (rollback is just stop + remove the
+# keeper cron).
+[Unit]
+Description=iLink WeChat bridge hybrid poll daemon
+After=network-online.target
+Wants=network-online.target
+# Fix4 M-16: explicit start rate limiting. A daemon that cannot get
+# the driver lock (a long hook/fetch round holds it) retries a few
+# times and then exits 2; without a limit systemd's default (5 starts
+# in 10s) would rate-limit the unit exactly when the lock frees up.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/wechat-ilink-muse-bridge
+Environment=ILINK_DATA_DIR=/path/to/wechat-ilink-data
+ExecStart=/usr/bin/python3 /path/to/wechat-ilink-muse-bridge/ilink.py daemon
+Restart=always
+RestartSec=5
+# Fix4 L-09: stopping mid-poll (40s long-poll) or mid-download must
+# have room to finish the round gracefully instead of being SIGKILLed
+# at systemd's 90s default.
+TimeoutStopSec=180
+# Run as a dedicated user that owns the data dir / state dir (the one
+# that ran `ilink.py qrcode` + `login` + `bind`); create one with e.g.
+# `useradd -m ilink` and chown the data dir to it. Only use root if the
+# bridge itself is deliberately run as root — a compromised daemon
+# would otherwise run as root (review 2026-12-15, L-05).
+User=ilink
+
+[Install]
+WantedBy=multi-user.target

@@ -86,6 +86,8 @@ class VersionCheckTest(unittest.TestCase):
         ilink.QUOTE_CACHE_LOCK_FILE = os.path.join(DATA_DIR, "quote_cache.lock")
         ilink.VERSION_NOTIFY_FILE = os.path.join(DATA_DIR, "version_notify.json")
         ilink.UPDATE_OFFER_FILE = os.path.join(DATA_DIR, "update_offer.json")
+        ilink.VERSION_CHECK_CACHE_FILE = os.path.join(
+            DATA_DIR, "version_check_cache.json")
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):

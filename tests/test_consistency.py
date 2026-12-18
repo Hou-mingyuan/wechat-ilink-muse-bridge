@@ -125,8 +125,15 @@ class CliArgsTest(unittest.TestCase):
                     self.assertIn("usage:", err)
 
     def test_unknown_command_still_exit_2(self):
-        code, _, _ = self._run_main(["ilink.py", "bogus"])
+        code, out, err = self._run_main(["ilink.py", "bogus"])
         self.assertEqual(code, 2)
+        # L-28 (review 2026-12-15, round 4): one usage line + the
+        # command list on stderr, not the ~100-line module docstring.
+        self.assertEqual(err.strip().count("\n"), 0)
+        self.assertTrue(err.startswith("usage: ilink.py <command>"))
+        self.assertIn("smoke-test", err)
+        self.assertNotIn("iLink WeChat bot client", out)
+        self.assertNotIn("iLink WeChat bot client", err)
 
 
 class DaemonPollExceptionTest(unittest.TestCase):

@@ -60,7 +60,8 @@ Muse 的主聊天里说一句"把待批名单里的加进白名单"，它会把�
   都不做这个**，直接逐条回复的机器人会显得很机械，还会慢一拍答非所问
 - **发送图片/文件/视频** — 走 `getuploadurl` 申请上传 → AES-128-ECB 加密 →
   CDN 上传 → `sendmessage` 带媒体 item，图片、文件、视频都支持（回复和主动
-  推送两种模式）。协议细节有坑（两处枚举/编码不一致），代码里有注释
+  推送两种模式）。协议细节有坑（两处枚举/编码不一致），代码里有注释。
+  ECB 为协议要求，仅做传输加密，不提供完整性，敏感文件不建议走此通道。
 - **"正在输入"状态** — 回复生成期间自动亮起 typing 指示
   （`getconfig` 取 `typing_ticket` + `sendtyping` 开关，票据缓存 9 分钟），
   等待不干等，对方能看到机器人"活着"
@@ -73,14 +74,17 @@ Muse 的主聊天里说一句"把待批名单里的加进白名单"，它会把�
 - **入站去重** — 服务端偶尔会重复投递同一条消息；poll 按 `message_id`
   过滤（最近 500 条落盘记录），同一条消息不会被回复两遍
 - **主人白名单** — 只有 `owner.json` 名单内的微信号能唤醒机器人
-  （代码层强制，同一人的多个账号可以都加）；名单外消息在 poll 阶段
+  （代码层强制；单桥一次只能连一个微信号，多号请各跑独立实例）；名单外消息在 poll 阶段
   直接丢弃、不入队不唤醒，发信人 ID 只进待批名单等你人工确认；
   没配名单时默认拒绝所有人
 - **告警闭环** — 不只报坏也报好：授权过期先报一次、每小时复报；
   轮询连续失败满 10 分钟才报（防抖动误报）；恢复正常后报一句平安；
   worker 处理卡住超 10 分钟会自动回收队列并告警
 - **health 自检** — `ilink.py health` 一条命令看全状态：登录时长、
-  token 在线探活、队列积压、最近轮询错误，退出码 0/1/2 可直接接监控
+  token 在线探活、队列积压、最近轮询错误，退出码 0/1/2 可直接接监控。
+  注意：OK 只代表本地检查通过，不等于 token 仍有效——无缓存
+  context_token 时探活会跳过并报 warning；隔离的损坏批次
+  （`ilink-pending.json.corrupt-*`）会判 BAD，需人工处理。
 - **token 过期只吵一次** — 过期后落一个标记文件，只通知用户重扫一次
 - **引用消息还原** — 微信里引用一条消息再提问时，机器人能看到被引的原文
   （文字、文件都行）：poll 保留服务端下发的引用关系，本地缓存 id→原文
@@ -150,16 +154,60 @@ Claude Code 类（[crazynomad/weixin-claude-bot](https://github.com/crazynomad/w
 | --- | --- | --- |
 | 独立守护进程（示例） | 任何服务器/VPS | `daemon.py` |
 | Muse hook | Muse 运行时（生产在用） | `examples/muse-hook/` |
+| Hybrid（daemon + hook 分工） | hook 调度会被压住的环境 | `ilink.py daemon` + `examples/muse-hook/` |
 
 > 注：`daemon.py` 是**示例驱动**，为展示协议与最小可运行实现而写：处理完成
 > 后才提交游标，崩溃或 handler 异常的窗口内同一批消息会被重投（至少一次、
 > 可能重复），不承诺生产级可靠。需要生产级投递（落盘队列、崩溃恢复、告警
-> 闭环）请用 hook 驱动。
+> 闭环）请用 hook 驱动。Hybrid 里的 `ilink.py daemon` 不是示例驱动：它只做
+> 轮询+落盘+点亮 typing（不回消息、不唤醒 worker），与 hook 共用同一套
+> pending 队列和两段式提交，可靠性与 hook 驱动相同。
 
 两种驱动只能二选一跑，本仓库用共享驱动锁（状态目录下的
 `ilink-driver.lock`）强制执行：先跑起来的驱动赢，后到的安静让路
 （hook 被挡时不 touch 心跳、不 poll、不 wake；daemon 被挡时拒绝启动）。
+Hybrid 是例外：daemon 与 hook 同时跑，但分工不同——daemon 常驻轮询落盘，
+hook 只干唤醒 worker、告警和自检；daemon 死了（锁空闲）hook 当轮接管拉消息。
 `ilink-watch.lock` 只防 hook 自己重叠，与驱动锁分工不同。
+
+## 生产部署：hook + daemon（Hybrid）与维护分发器
+
+上面是两种驱动的通用说明，下面是生产实际在跑的组合（2026-12 起）：
+
+**Hybrid 分工**：`ilink.py daemon` 常驻轮询（systemd 服务
+`ilink-daemon`，`Restart=always`），只做轮询、落盘、点亮 typing、
+提交游标——不唤醒 worker、不回消息；hook（`ilink-watch.sh`，每
+~5 秒）见 daemon 心跳新鲜（<60 秒）就跳过拉消息，只干唤醒
+worker、告警和自检。daemon 死了（锁空闲）hook 当轮接管拉消息；
+daemon 占着锁但心跳过期时只告警 `daemon_stale`、不接管。回滚
+就是停 daemon（`systemctl stop ilink-daemon`）+ 撤分发器，
+hook 下一轮自动恢复拉消息。
+
+**共享驱动锁**：`ilink-driver.lock`（状态目录下）强制“二选一”，
+先跑起来的驱动赢，后到的安静让路；`ilink-watch.lock` 只防 hook
+自己重叠，与驱动锁分工不同。两个驱动必须指向同一个状态目录，
+锁才共享。
+
+**维护任务分发器**：桥的 8 个维护定时任务并成一个 cron 入口
+（`ilink-dispatch`，每 2 分钟跑 `examples/muse-hook/ilink-dispatch.sh`）：
+keeper 每轮、pending 看门狗与 warm-typing 每 5 分钟、存活看门狗
+每 15 分钟、提醒巡查每 15 分钟、快照每小时、事件合并每天 07:54、
+chatlog 轮转每月 1 号。分发器只负责“到没到时间、该跑哪个、跑完
+汇总”，不重写子任务逻辑；到期的动脑任务打印 `DUE:<task>` 由
+agent 执行，执行完调 `--mark-done <task>` 更新时间戳。一轮里
+某个子任务失败不堵后面的（打印 `DISPATCH_FAIL` 继续跑）。
+新部署只建这一个 cron，不要再建 8 个分开的任务；老部署按
+`AGENTS.md` §2.5 迁移（先建分发器、验证跑起来一轮、再删 8 个旧任务）。
+
+**keeper**（`ilink-keeper.sh`，由分发器每轮调用）：unit 丢了从
+home 备份恢复并拉起服务，服务 inactive 就 start；pending 积压
+超 60 秒无人认领、且无 warm worker 时经 cron 输出告警
+`KEEPER_WAKE`。`ilink-daemon-off` 标记可暂停恢复。systemd unit
+模板在 `examples/muse-hook/ilink-daemon.service`，home 里留一份
+编辑过的副本——`/etc` 不随 VM 替换保留，丢了靠 keeper / cron
+锚点从备份恢复。
+
+细节见 `examples/muse-hook/README.md` 与 `AGENTS.md` §2、§2.5、§4。
 
 ## 快速开始
 
@@ -222,6 +270,7 @@ python3 ilink.py unsubscribe <owner_id>                # 取消更新提醒
 python3 ilink.py update-to <tag> [--hook-dir <dir>]    # 装指定 Release（两阶段、失败回滚）
 python3 ilink.py rollback [--hook-dir <dir>]           # 从最新 .bak-* 备份恢复
 python3 ilink.py watchdog [--max-age-mins N]           # hook 心跳看门狗（默认 30 分钟）
+python3 ilink.py warm-typing                           # 预热 typing 票据（只刷新缓存，不亮提示）
 python3 ilink.py stats                                 # 本地快照（不调服务端）
 python3 ilink.py preflight                             # 登录前环境预检
 python3 ilink.py rotate-chatlog                        # 往月对话记录归档
@@ -229,7 +278,18 @@ python3 ilink.py prune-media [--dry-run]               # 媒体保留清理（�
 python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
 ```
 
-数据目录默认 `./data/`，可用环境变量 `ILINK_DATA_DIR` 覆盖。
+数据目录默认 `./data/`，可用环境变量 `ILINK_DATA_DIR` 覆盖。数据目录
+必须落在 VM 替换后仍保留的位置（例如 home 目录下；`/tmp` 或临时盘
+不行）：发送账本、审计日志、pending 队列、contacts 缓存都在里面，
+丢了它们就丢了去重历史（账本丢了但审计还在时 `health` 会告警）。
+
+生产移植：`python3 port_from_repo.py [目标目录]` 把仓库版 `ilink.py`
+移植到生产式部署（只改 BRIDGE 硬编码，其余逐字节一致；流程是
+备份→替换→编译→一致性检查→`health` 门禁→只留最近 10 个备份）。
+它只覆盖 `ilink.py` 一个文件，不覆盖 hook 脚本——hook 脚本走
+`ilink.py update-to --hook-dir <dir>`，五个脚本（`ilink-watch.sh`、
+`ilink-warm-wait.sh`、`ilink-dispatch.sh`、`ilink-keeper.sh`、
+`ilink-pending-watchdog.sh`）都在更新覆盖范围里，见下节。
 
 ## 已知限制（先说丑话）
 
@@ -238,9 +298,15 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   静默丢弃机器人发出的语音消息（接口返回成功、客户端永不显示），
   本项目与多个独立 SDK 均已实测复现。这是腾讯通道侧的限制，
   不是实现问题；社区已在腾讯官方仓库提出需求
-  （Tencent/openclaw-weixin #91、#282），至今未开放。本项目已实现
-  并保留 `send-voice`（SILK 编码全链路），官方一旦支持即可直接
-  启用。在此之前想让机器人“出声”，可把音频当文件或视频发送。
+  （Tencent/openclaw-weixin #91、#282），至今未开放。语音条的
+  SILK 编码全链路仍在代码里（`_media_item`），但
+  `send-voice` / `proactive-voice` 已禁用：通道会静默丢弃语音、
+  API 却返回成功，继续开放等于假成功；官方一旦支持再恢复这两个
+  命令。在此之前想让机器人“出声”，可把音频当文件或视频发送。
+- **send/proactive 不校验收件人** — 本地 CLI 调用者即被信任主体（须
+  持有本机 shell 与 `session.json`），`send` / `proactive`（含媒体版）
+  命令本身不对收件人做 owner 白名单校验；不要把这些命令暴露给非本地
+  调用方，再假设存在收件人鉴权。
 - **工具调用进度消息发不出去（接口有、通道不用）**：iLink 协议里
   确实定义了这东西——消息类型 11（`tool_call_start_item`）和 12
   （`tool_call_result_item`），腾讯官方插件也会在模型每次调工具时
@@ -266,8 +332,13 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   msg_id（svr_id 只是备用查找路径），出站则完全没有对应字段。本
   项目因此不实现出站引用，也不用“正文前贴原文”冒充引用。
 - **登录态寿命不确定**：社区早期经验说约 24 小时，但本项目生产实测
-  一次登录已稳定运行 3 天以上未过期（2026-10），可能因账号而异；
+  一次登录已稳定运行 60 天以上未过期（2026-12），可能因账号而异；
   真过期时需重新扫码（本仓库做了“过期只通知一次”，重扫还得人来）。
+- **主动推送依赖缓存的 context_token，约一天过期**：`context_token`
+  只跟着入站消息来，官方没写 TTL，生产实测约一天（非精确 24 小时）；
+  过期后主动推送失败（`ret=-2`），去 token 兜底重试与空游标
+  `getupdates` 拿新 token 均已实测无效——只能等主人在微信发一条
+  消息，下一轮询刷新 token 后推送才恢复。不用重新扫码。
 - **只能收到主动发给机器人的消息**：iLink 是独立的机器人身份，
   看不到你主号的消息、通讯录、朋友圈——官方协议里根本没有这些端点，
   谁说有谁就是在用逆向协议（有封号风险）。
@@ -280,7 +351,8 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   需要手动去改——凡是改了契约的版本，更新程序会把新版 AGENTS.md
   下载到部署目录的 AGENTS.md.new 备查，对照改一下定义才能生效；
   更新完的消息里也会写明这一点。只装 Release tag，不装 main 的
-  最新代码，也不认任意链接。
+  最新代码，也不认任意链接。更新校验的信任锚是 GitHub 账号安全：
+  hash 与代码同出一个 release，无签名（sigstore/GPG 是后续方向）。
 - **微信内斜杠命令：不做**：微信不像 Telegram，输入 / 不会弹出
   命令菜单，斜杠命令发出去只是普通文字、没有发现入口；分身是
   LLM，自然语言已覆盖同类意图（“状态怎么样”“忘掉上面说的”
@@ -306,8 +378,9 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
 `.gitignore`，**永远不要提交、不要分享**。聊天记录、联系人缓存同理。
 
 **主人白名单（代码层强制）**：`data/owner.json` 的 `owner_ids` 是唯一
-能唤醒机器人的发信人名单（同一人的多个微信号可以都填上，`owner_id`
-是主号）。名单外的消息在 poll 阶段就被丢弃：不入队、不唤醒、不写
+能唤醒机器人的发信人名单（`owner_id` 是主号）。注意：单桥一次只能
+连一个微信号，`owner_ids` 里填多个号也不会让第二号上线——第二号
+扫码会把第一号顶掉；多号请各跑独立实例。名单外的消息在 poll 阶段就被丢弃：不入队、不唤醒、不写
 联系人缓存、媒体不下载；发信人的 ID 只会记进
 `data/unknown_senders.json` 待你人工确认添加。没配 `owner.json` 时
 **默认拒绝所有人**，先按快速开始第 2 步用 `bind` 完成绑定。绑定窗口

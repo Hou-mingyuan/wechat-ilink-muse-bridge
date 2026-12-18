@@ -106,13 +106,16 @@ class AuditTest(unittest.TestCase):
         self.assertEqual([e["attempt"] for e in lines], [1, 2])
 
     def test_proactive_retry_audited(self):
+        # First response is ret=-2 WITHOUT a message_id (round 4,
+        # H-07): only then is a tokenless retry correct. A first
+        # response that already carries a message_id must NOT be
+        # retried — see test_fix4_exactly_once.ProactiveRetMinus2Test.
         calls = {"n": 0}
 
         def fake_api(*args, **kwargs):
             calls["n"] += 1
             if calls["n"] == 1:
-                return {"code": 0, "ret": -2, "errmsg": "",
-                    "message_id": "mid-0"}
+                return {"code": 0, "ret": -2, "errmsg": ""}
             return {"code": 0, "message_id": "mid-1"}
 
         with mock.patch.object(ilink, "api", side_effect=fake_api):
@@ -206,8 +209,11 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(api.call_count, 0)
 
     def test_expired_ledger_entry_ignored(self):
+        # A legacy sent entry older than the 30-day sent TTL is
+        # ignored (review 2026-12-10, round 3 split the old single
+        # 24h TTL into 7 days for intents and 30 days for sends).
         with open(ilink.SEND_LEDGER_FILE, "w") as f:
-            json.dump({"m-old": {"client_id": "c", "at": int(time.time()) - 90000,
+            json.dump({"m-old": {"client_id": "c", "at": int(time.time()) - 31 * 86400,
                                   "result": "ok"}}, f)
         api = mock.Mock(return_value={"code": 0, "message_id": "mid-1"})
         with mock.patch.object(ilink, "api", api):
@@ -226,7 +232,7 @@ class LedgerTest(unittest.TestCase):
 
         path = os.path.join(DATA_DIR, "pic.jpg")
         with open(path, "wb") as f:
-            f.write(b"fake-jpeg")
+            f.write(b"\xff\xd8\xff\xe0fake-jpeg")
         api = mock.Mock(return_value={"code": 0, "message_id": "mid-1"})
         with mock.patch.object(ilink, "_upload_media", side_effect=fake_upload), \
                 mock.patch.object(ilink, "api", api):

@@ -170,6 +170,68 @@ class IntentTest(unittest.TestCase):
         self.assertEqual(api.call_count, 0)
 
 
+class LedgerTtlTest(unittest.TestCase):
+    """Intent and sent entries keep different lifetimes (review
+    2026-12-10, round 3): the old single 24h TTL let a send that
+    actually went out but stayed unconfirmed re-send with a fresh
+    client_id once a queued task resumed more than a day later, and
+    let a late retry of the same key miss SEND_ALREADY_SENT."""
+
+    def setUp(self):
+        _pin_paths(self)
+
+    def _write_ledger(self, book):
+        with open(ilink.SEND_LEDGER_FILE, "w") as f:
+            json.dump(book, f)
+
+    def test_sent_entry_fresh_after_24h(self):
+        now = int(time.time())
+        self._write_ledger({"k": {"client_id": "c1", "at": now - 2 * 86400,
+                                  "status": "sent"}})
+        self.assertIsNotNone(ilink._check_send_ledger("k"))
+
+    def test_sent_entry_expires_after_30d(self):
+        now = int(time.time())
+        self._write_ledger({"k": {"client_id": "c1", "at": now - 31 * 86400,
+                                  "status": "sent"}})
+        self.assertIsNone(ilink._check_send_ledger("k"))
+
+    def test_intent_entry_reused_after_24h(self):
+        now = int(time.time())
+        self._write_ledger({"k": {"client_id": "c-old",
+                                  "at": now - 2 * 86400, "status": "intent"}})
+        client_id, already = ilink._resolve_send_intent("k")
+        self.assertEqual(client_id, "c-old")
+        self.assertFalse(already)
+
+    def test_intent_entry_expires_after_7d(self):
+        # Round 4, H-06/M-09: an intent past its 7-day TTL is NOT
+        # given a fresh client_id any more — it flips to 'unknown'
+        # and reuses the original client_id for another 30 days, so
+        # a send that actually went out but stayed unconfirmed is
+        # still deduped by the server on retry.
+        now = int(time.time())
+        self._write_ledger({"k": {"client_id": "c-old",
+                                  "at": now - 8 * 86400, "status": "intent"}})
+        client_id, already = ilink._resolve_send_intent("k")
+        self.assertEqual(client_id, "c-old")
+        self.assertFalse(already)
+        self.assertEqual(
+            json.load(open(ilink.SEND_LEDGER_FILE))["k"]["status"],
+            "unknown")
+
+    def test_prune_keeps_old_sent_drops_old_intent(self):
+        now = int(time.time())
+        book = {"sent-old": {"client_id": "c1", "at": now - 2 * 86400,
+                             "status": "sent"},
+                "intent-old": {"client_id": "c2", "at": now - 8 * 86400,
+                               "status": "intent"},
+                "intent-new": {"client_id": "c3", "at": now - 2 * 86400,
+                               "status": "intent"}}
+        kept = ilink._prune_send_ledger(book, now)
+        self.assertEqual(set(kept), {"sent-old", "intent-new"})
+
+
 class LedgerWriteFailureTest(unittest.TestCase):
     """Ledger write failures must be loud, never silent (ChatGPT
     follow-up, point 3): an unpersisted intent aborts the send before
@@ -242,7 +304,7 @@ class LedgerWriteFailureTest(unittest.TestCase):
     def test_media_intent_write_failure_aborts_before_upload(self):
         path = os.path.join(DATA_DIR, "pic.jpg")
         with open(path, "wb") as f:
-            f.write(b"fake-jpeg")
+            f.write(b"\xff\xd8\xff\xe0fake-jpeg")
         uploads = mock.Mock()
         api = mock.Mock(return_value={"code": 0, "message_id": "mid-1"})
         with mock.patch.object(ilink, "_upload_media", uploads), \
@@ -262,7 +324,7 @@ class MediaCapTest(unittest.TestCase):
         _pin_paths(self)
         self.path = os.path.join(DATA_DIR, "pic.jpg")
         with open(self.path, "wb") as f:
-            f.write(b"fake-jpeg")
+            f.write(b"\xff\xd8\xff\xe0fake-jpeg")
 
     def _fake_upload(self, *args, **kwargs):
         return {"media": {"encrypt_query_param": "x", "aes_key": "eQ==",

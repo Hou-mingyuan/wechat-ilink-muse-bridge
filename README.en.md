@@ -91,7 +91,8 @@ keeps a stranger from talking their way onto the allowlist.
   poll filters by `message_id` (last 500 persisted to disk), so one message
   never gets two replies
 - **Owner allowlist** — only senders listed in `owner.json` can wake the
-  bot (enforced in code; several accounts of the same human are fine).
+  bot (enforced in code; one bridge binds one WeChat account at a time —
+  run a separate instance per account for several accounts).
   Anyone else is dropped at poll time — never queued, never waking the
   agent — and their id lands in an approval queue for manual review.
   With no allowlist configured, everyone is denied by default
@@ -207,6 +208,56 @@ lock exits without polling or waking.
 > production-grade delivery. For that (durable on-disk queue, crash
 > recovery, closed-loop alerting), use the hook driver.
 
+## Production setup: hook + daemon (hybrid) and the maintenance dispatcher
+
+The above is the general picture for the two drivers; this is the
+combination actually running in production (since Dec 2026):
+
+**Hybrid split**: `ilink.py daemon` polls around the clock (systemd
+service `ilink-daemon`, `Restart=always`) and only polls, lands batches,
+lights typing and commits the cursor — it never wakes the worker and
+never replies. The hook (`ilink-watch.sh`, about every 5s) skips polling
+while the daemon heartbeat is fresh (<60s) and only wakes the worker,
+alerts and self-checks. If the daemon dies (lock free), the hook takes
+over polling for that round; if the daemon holds the lock but its
+heartbeat is stale, the hook only alerts `daemon_stale` and does not
+take over. Rollback is stopping the daemon
+(`systemctl stop ilink-daemon`) plus removing the dispatcher, and the
+hook resumes polling on its next run.
+
+**Shared driver lock**: `ilink-driver.lock` (in the state directory)
+enforces "pick one" — whichever driver starts first wins and the other
+quietly steps aside; `ilink-watch.lock` only guards the hook against
+overlapping with itself. Both drivers must point at the same state
+directory for the lock to be shared.
+
+**Maintenance dispatcher**: the bridge's 8 recurring maintenance jobs
+are folded into a single cron entry (`ilink-dispatch`, running
+`examples/muse-hook/ilink-dispatch.sh` every 2 minutes): keeper every
+round, pending watchdog and warm-typing every 5 minutes, liveness
+watchdog every 15 minutes, reminder watch every 15 minutes, snapshot
+hourly, memory merge daily at 07:54, chatlog rotation on the 1st of the
+month. The dispatcher only decides what is due and runs it; it does not
+reimplement any subtask. Thinking subtasks print `DUE:<task>` for the
+agent to do, then confirm with `--mark-done <task>`. A failed subtask
+never blocks the rest of the round (it prints `DISPATCH_FAIL` and the
+round continues). New deployments set up only this one cron — do not
+create 8 separate jobs; existing deployments migrate per `AGENTS.md`
+§2.5 (create the dispatcher first, verify one round, then delete the
+8 old jobs).
+
+**Keeper** (`ilink-keeper.sh`, called every round by the dispatcher):
+restores a missing unit from the home backup and starts it, starts an
+inactive service, and alerts `KEEPER_WAKE` via cron output when a batch
+sits in pending over 60 seconds with nobody claiming it and no warm
+worker on duty. Touch `ilink-daemon-off` to pause recovery. The systemd
+unit template is `examples/muse-hook/ilink-daemon.service`; keep an
+edited copy next to the data dir — `/etc` does not survive a VM
+replacement, and a lost unit is restored from backup by the keeper /
+cron anchor.
+
+Details: `examples/muse-hook/README.md` and `AGENTS.md` §2, §2.5, §4.
+
 ## Quick start
 
 ```bash
@@ -296,10 +347,12 @@ The data directory defaults to `./data/` and can be overridden with the
   renders in the client. Reproduced by this project and several
   independent SDKs. This is a limitation of Tencent's channel, not of
   this implementation; it has been requested in Tencent's official repo
-  (Tencent/openclaw-weixin #91, #282) and remains unimplemented. A
-  complete `send-voice` implementation (full SILK pipeline) ships in
-  this repo and will start working the moment the channel allows it.
-  Until then, audio can still be delivered as a file or video message.
+  (Tencent/openclaw-weixin #91, #282) and remains unimplemented. The
+  full SILK pipeline still ships in this repo (the item builder), but
+  `send-voice` / `proactive-voice` are disabled: the channel silently
+  drops voice while the API reports success, so leaving them open would
+  be a false success; they will be re-enabled once the channel delivers
+  voice. Until then, audio can still be delivered as a file or video message.
 - **Tool-call progress messages don't go through (defined by the
   protocol, ignored by the channel)**: the iLink protocol does define
   these — message types 11 (`tool_call_start_item`) and 12
@@ -335,9 +388,10 @@ The data directory defaults to `./data/` and can be overridden with the
   does not fake it by pasting the original text into the message body.
 - **Session lifetime is uncertain**: early community reports suggested
   roughly 24 hours, but in production a single login here has stayed valid
-  for 3+ days (Oct 2026); it may vary by account. Expiry means a human has
+  for 60+ days (Dec 2026); it may vary by account. Expiry means a human has
   to re-scan the QR code (this repo only implements "notify once" —
   re-scanning is still manual).
+- **Proactive push depends on a cached context_token that expires in about a day**: the token only arrives with inbound messages, its TTL is undocumented, and production measures about a day (not exactly 24 hours). After expiry, proactive pushes fail (`ret=-2`); the no-token fallback retry and fetching a fresh token with an empty-cursor `getupdates` have both been tested and do not work — the push only recovers after the owner sends any WeChat message and the next poll refreshes the token. No re-scan needed.
 - **Bots only see messages sent to the bot**: iLink is a separate bot
   identity. It cannot see your main account's messages, contacts, or
   Moments — the official protocol simply has no such endpoints. Anyone
@@ -389,8 +443,11 @@ it local, it is already in `.gitignore`, and **never commit or share it**.
 The same goes for chat logs and the contacts cache.
 
 **Owner allowlist (enforced in code)**: `owner_ids` in `data/owner.json`
-is the only set of senders that can wake the bot (several accounts of the
-same human are fine; `owner_id` is the primary). Anyone else's messages
+is the only set of senders that can wake the bot (`owner_id` is the
+primary). Note: one bridge binds one WeChat account at a time — listing
+several accounts in `owner_ids` does not bring a second one online;
+scanning with a second account drops the first. Run a separate instance
+per account. Anyone else's messages
 are dropped at poll time: never queued, never waking the agent, never
 written to the contacts cache, media never downloaded. The sender's id
 is only recorded in `data/unknown_senders.json` for manual approval.

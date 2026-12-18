@@ -53,13 +53,20 @@ class ReviewFixesTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             result = ilink.download_media_item(item, 3)
-        self.assertIsNone(result)
+        # (path, error_code): no aes_key is a specific diagnosis, not
+        # a generic failure (review 2026-12-15, M-32).
+        self.assertEqual(result, (None, "no_aes_key"))
         self.assertEqual(out.getvalue(), "")
         self.assertIn("MEDIA_ERROR", err.getvalue())
 
-    def test_poll_stdout_is_pure_json_when_media_fails(self):
-        # A voice item whose download blows up must still yield ONE clean
-        # JSON document on stdout — the batch may not be poisoned.
+    def test_poll_stdout_is_pure_json_and_defers_media(self):
+        # Poll must yield ONE clean JSON document on stdout, and must
+        # not download media at all: a voice item whose download would
+        # blow up is returned as media_status "pending" with its raw
+        # descriptor, for fetch-media to handle after landing + commit
+        # (review 2026-12-10, P1 — the old version of this test pinned
+        # media_error "boom" on the poll entry; the failure now
+        # surfaces in fetch-media, see test_media_deferred).
         voice_msg = {
             "message_id": 987001, "message_type": 1,
             "from_user_id": "u1", "context_token": "ctx1",
@@ -77,7 +84,7 @@ class ReviewFixesTest(unittest.TestCase):
         ilink.save_contacts = lambda c: None
         ilink.load_owner_ids = lambda: {"u1"}  # sender is the owner here
         ilink.download_media_item = lambda item, t: (_ for _ in ()).throw(
-            RuntimeError("boom"))
+            AssertionError("poll must not download media"))
         try:
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -89,7 +96,9 @@ class ReviewFixesTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         data = json.loads(out.getvalue())  # must parse as a single document
         self.assertEqual(len(data["msgs"]), 1)
-        self.assertEqual(data["msgs"][0]["media_error"], "boom")
+        self.assertEqual(data["msgs"][0]["media_status"], "pending")
+        self.assertNotIn("media_error", data["msgs"][0])
+        self.assertNotIn("media_path", data["msgs"][0])
         self.assertEqual(data["commit"]["ids"], ["987001"])
 
     def test_voice_playtime_maps_to_duration(self):

@@ -43,5 +43,34 @@ class VoiceItemTest(unittest.TestCase):
         self.assertEqual(fil["file_item"]["len"], "100")
 
 
+class VoiceCliDisabledTest(unittest.TestCase):
+    """The voice CLIs refuse outright instead of printing SEND_OK for
+    a message the channel silently drops (review 2026-12-10, round 3).
+    Argument validation still runs first: bad usage exits 2, exactly
+    as before (see test_review_20261029 CliIntArgsTest)."""
+
+    def _run_main(self, argv):
+        import contextlib
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = ilink.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_send_voice_refused(self):
+        code, out, _ = self._run_main(
+            ["ilink.py", "send-voice", "u1", "ctx", "/tmp/x.silk", "4560"])
+        self.assertEqual(code, 1)
+        self.assertIn("VOICE_UNSUPPORTED", out)
+        self.assertNotIn("SEND_OK", out)
+
+    def test_proactive_voice_refused(self):
+        code, out, _ = self._run_main(
+            ["ilink.py", "proactive-voice", "u1", "/tmp/x.silk", "4560"])
+        self.assertEqual(code, 1)
+        self.assertIn("VOICE_UNSUPPORTED", out)
+        self.assertNotIn("PROACTIVE_OK", out)
+
+
 if __name__ == "__main__":
     unittest.main()

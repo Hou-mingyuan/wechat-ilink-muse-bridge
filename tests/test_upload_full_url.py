@@ -64,9 +64,9 @@ class UploadFullUrlTest(unittest.TestCase):
     def test_full_url_preferred(self):
         CAPTURED["upload_response"] = {
             "upload_param": "P",
-            "upload_full_url": "https://cdn.example/full?x=1"}
+            "upload_full_url": "https://cdn.qpic.cn/full?x=1"}
         up = ilink._upload_media("u1", b"hello", 4, "tok")
-        self.assertEqual(CAPTURED["url"], "https://cdn.example/full?x=1")
+        self.assertEqual(CAPTURED["url"], "https://cdn.qpic.cn/full?x=1")
         self.assertEqual(up["media"]["encrypt_query_param"], "DLPARAM")
 
     def test_constructed_url_fallback(self):
@@ -78,9 +78,19 @@ class UploadFullUrlTest(unittest.TestCase):
 
     def test_full_url_without_param(self):
         CAPTURED["upload_response"] = {
-            "upload_full_url": "https://cdn.example/only-full"}
+            "upload_full_url": "https://cdn.qpic.cn/only-full"}
         ilink._upload_media("u1", b"hello", 4, "tok")
-        self.assertEqual(CAPTURED["url"], "https://cdn.example/only-full")
+        self.assertEqual(CAPTURED["url"], "https://cdn.qpic.cn/only-full")
+
+    def test_full_url_non_allowlisted_host(self):
+        # Issue #19: the server's upload host varies by deployment,
+        # so a full URL on a host outside the download allowlist is
+        # still used verbatim (structural validation only).
+        CAPTURED["upload_response"] = {
+            "upload_full_url": "https://upload.example.test/full?x=1"}
+        ilink._upload_media("u1", b"hello", 4, "tok")
+        self.assertEqual(CAPTURED["url"],
+                         "https://upload.example.test/full?x=1")
 
     def test_neither_raises(self):
         CAPTURED["upload_response"] = {}

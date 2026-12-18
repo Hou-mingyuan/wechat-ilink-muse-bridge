@@ -129,7 +129,7 @@ class LoginCompletionTest(unittest.TestCase):
             {"status": "waiting", "redirect_url": "redirect/path"}]
         code, out = run_login()
         self.assertEqual(code, 0)
-        self.assertIn("LOGIN_REDIRECT:redirect/path", out)
+        self.assertIn("LOGIN_REDIRECT:ilinkai.weixin.qq.com/redirect/path", out)
         self.assertEqual(read_session()["bot_token"], "tok-redirect")
 
     def test_verify_url_surfaced_then_confirmed(self):

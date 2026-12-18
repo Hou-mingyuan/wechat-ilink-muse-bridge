@@ -27,6 +27,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 DATA_DIR = tempfile.mkdtemp(prefix="ilink-test-rollback-")
@@ -87,6 +88,51 @@ class RollbackTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(self._read(self.script), "x = 1\n")
 
+    def test_mid_swap_failure_restores_swapped(self):
+        # Five targets now (ilink.py + all hook scripts); the second
+        # swap fails: the first must be restored from its
+        # .bak-pre-rollback copy, not left at the new version
+        # (review 2026-12-10, P2).
+        hook_dir = tempfile.mkdtemp(prefix="ilink-test-hook-")
+        watch = os.path.join(hook_dir, "ilink-watch.sh")
+        warm = os.path.join(hook_dir, "ilink-warm-wait.sh")
+        dispatch = os.path.join(hook_dir, "ilink-dispatch.sh")
+        keeper = os.path.join(hook_dir, "ilink-keeper.sh")
+        watchdog = os.path.join(hook_dir, "ilink-pending-watchdog.sh")
+        for target, content in (
+                (watch, "#!/usr/bin/env bash\necho current-watch\n"),
+                (warm, "#!/usr/bin/env bash\necho current-warm\n"),
+                (dispatch, "#!/usr/bin/env bash\necho current-dispatch\n"),
+                (keeper, "#!/usr/bin/env bash\necho current-keeper\n"),
+                (watchdog, "#!/usr/bin/env bash\necho current-watchdog\n")):
+            with open(target, "w") as f:
+                f.write(content)
+        self._backup(self.script, "x = 2\n", ".bak-v1.0.0")
+        self._backup(watch, "#!/usr/bin/env bash\necho old-watch\n",
+                     ".bak-v1.0.0")
+        self._backup(warm, "#!/usr/bin/env bash\necho old-warm\n",
+                     ".bak-v1.0.0")
+        self._backup(dispatch, "#!/usr/bin/env bash\necho old-dispatch\n",
+                     ".bak-v1.0.0")
+        self._backup(keeper, "#!/usr/bin/env bash\necho old-keeper\n",
+                     ".bak-v1.0.0")
+        self._backup(watchdog, "#!/usr/bin/env bash\necho old-watchdog\n",
+                     ".bak-v1.0.0")
+        real_replace = os.replace
+
+        def flaky_replace(src, dst):
+            if dst == watch:
+                raise OSError("disk gone")
+            return real_replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=flaky_replace):
+            rc, out = self._run(script_path=self.script, hook_dir=hook_dir)
+        self.assertEqual(rc, 1)
+        self.assertIn("ROLLBACK_FAILED:swap", out)
+        self.assertNotIn("ROLLBACK_OK", out)
+        self.assertEqual(self._read(self.script), "x = 1\n")  # restored
+        self.assertIn("echo current-watch", self._read(watch))  # untouched
+
     def test_no_backup_fails_without_touching(self):
         rc, out = self._run(script_path=self.script)
         self.assertEqual(rc, 1)
@@ -105,7 +151,10 @@ class RollbackTests(unittest.TestCase):
         hook_dir = tempfile.mkdtemp(prefix="ilink-test-hooks-")
         for name, new, old in (
                 ("ilink-watch.sh", "echo new\n", "echo old\n"),
-                ("ilink-warm-wait.sh", "echo new2\n", "echo old2\n")):
+                ("ilink-warm-wait.sh", "echo new2\n", "echo old2\n"),
+                ("ilink-dispatch.sh", "echo new3\n", "echo old3\n"),
+                ("ilink-keeper.sh", "echo new4\n", "echo old4\n"),
+                ("ilink-pending-watchdog.sh", "echo new5\n", "echo old5\n")):
             target = os.path.join(hook_dir, name)
             with open(target, "w") as f:
                 f.write("#!/usr/bin/env bash\n" + new)
@@ -115,10 +164,20 @@ class RollbackTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("RESTORED:ilink-watch.sh", out)
         self.assertIn("RESTORED:ilink-warm-wait.sh", out)
+        self.assertIn("RESTORED:ilink-dispatch.sh", out)
+        self.assertIn("RESTORED:ilink-keeper.sh", out)
+        self.assertIn("RESTORED:ilink-pending-watchdog.sh", out)
         self.assertIn("echo old\n",
                       self._read(os.path.join(hook_dir, "ilink-watch.sh")))
         self.assertIn("echo old2\n",
                       self._read(os.path.join(hook_dir, "ilink-warm-wait.sh")))
+        self.assertIn("echo old3\n",
+                      self._read(os.path.join(hook_dir, "ilink-dispatch.sh")))
+        self.assertIn("echo old4\n",
+                      self._read(os.path.join(hook_dir, "ilink-keeper.sh")))
+        self.assertIn("echo old5\n",
+                      self._read(os.path.join(
+                          hook_dir, "ilink-pending-watchdog.sh")))
 
     def test_hook_missing_backup_fails_all(self):
         self._backup(self.script, "x = 2\n", ".bak-v1.0.0")

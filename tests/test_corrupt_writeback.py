@@ -102,11 +102,16 @@ class CommitTest(unittest.TestCase):
         _pin_paths()
 
     def test_corrupt_session_left_in_place(self):
+        # Fix4 H-02: a corrupt session file used to report COMMIT_OK
+        # while skipping the cursor save — a lie the caller believed.
+        # Now the commit FAILS (exit 1, COMMIT_ERROR) while still
+        # leaving the corrupt file in place for inspection and keeping
+        # the seen ids that were recorded before the cursor step.
         with open(ilink.SESSION_FILE, "w") as f:
             f.write(GARBAGE)
         code, out = _run_commit({"cursor": "BUF-9", "ids": ["m1"]})
-        self.assertEqual(code, 0)
-        self.assertIn("COMMIT_OK", out)
+        self.assertEqual(code, 1)
+        self.assertIn("COMMIT_ERROR:cursor_not_persisted", out)
         self.assertEqual(_read(ilink.SESSION_FILE), GARBAGE)
         self.assertEqual(ilink.load_seen(), ["m1"])
 

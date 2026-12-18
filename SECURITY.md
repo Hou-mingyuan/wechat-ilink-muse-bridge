@@ -2,8 +2,13 @@
 
 ## Supported versions
 
-Only the latest `main` branch is supported. There are no versioned
-releases yet; if you deploy this project, track `main`.
+Only the latest `main` branch is supported. Releases are cut as
+versioned tags (`vX.Y.Z`); `ilink.py update-to <tag>` installs a tag
+and verifies it against the sha256 published in that release's
+notes — see AGENTS.md for the publisher note. There is no signature
+yet (sigstore/GPG is a documented future direction); the trust
+anchor for an update is the security of the GitHub account that
+cuts the release.
 
 ## Reporting a vulnerability
 
@@ -19,6 +24,24 @@ gain. You should get a reply within a few days.
 The bridge's data directory (`ILINK_DATA_DIR`, default `./data/`)
 contains `session.json` with the bot's **login token — a credential**.
 Anyone holding it can operate the bot session.
+
+Sensitive files — treat all of these like credentials and never
+commit them or paste their contents into an issue or PR:
+
+- `session.json` — bot login token.
+- `contacts.json` — per-owner `context_token` values (usable for
+  proactive pushes) plus typing tickets.
+- `qrcode.*` — QR login images (scanning one logs in as the bot).
+- `ilink-pending.json` / `ilink-processing.json` (in the hook state
+  dir, `~/hooks/state` by default) — queued batches with message
+  text and `context_token` values in cleartext.
+- `send_ledger.json` / `send_audit.jsonl` — send history and
+  idempotency keys.
+- `*.bak-*` backup files and `AGENTS.md.new` — copies of the bridge
+  code / contract; the backups sit next to the data dir.
+- The hook state directory as a whole (`~/hooks/state` by default)
+  is sensitive: besides the queue files above it holds the daemon
+  heartbeat/status, alert state, and the warm-worker marker.
 
 - Never commit the data directory, a session file, a QR login image,
   or unredacted chat logs to git, an issue, or a pull request.
