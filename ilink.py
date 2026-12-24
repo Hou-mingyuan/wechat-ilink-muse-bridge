@@ -3219,11 +3219,34 @@ def headers(token=None):
     return h
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every HTTP redirect for api() calls (issue #21).
+
+    urllib's default opener follows 301/302/303/307/308 and keeps the
+    Authorization header across hosts (and allows https -> http
+    downgrade). api() always carries the bot_token, so a redirect
+    issued by a compromised or misconfigured ilinkai server would
+    leak the token to a third party. The iLink API never legitimately
+    redirects, so any redirect is a failure: refuse it and let the
+    HTTPError surface to the caller, which treats it as a transient
+    API failure. A post-hoc final-URL re-check (the _http_get_range
+    approach) cannot fix this: by the time the final URL is seen,
+    the redirected request — header included — has already gone out.
+    """
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# Module-level opener for api(): same default handlers as urlopen,
+# except redirects are refused outright (see _NoRedirectHandler).
+_API_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def api(method, path, body=None, token=None, timeout=40):
     url = f"{BASE_URL}/{path}"
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers=headers(token), method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _API_OPENER.open(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 
