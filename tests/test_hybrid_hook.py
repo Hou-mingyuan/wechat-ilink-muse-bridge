@@ -79,7 +79,7 @@ class HybridHookTest(unittest.TestCase):
         with open(self.runtime, "w") as f:
             f.write(RUNTIME_STUB)
         with open(SCRIPT_SRC) as f:
-            script = f.read().replace("-cmin +10", "-mmin +10")
+            script = f.read().replace('-cmin +"$STALE_PROC_MIN"', "-mmin +10")
         self.script = os.path.join(self.dir, "watch.sh")
         with open(self.script, "w") as f:
             f.write(script)

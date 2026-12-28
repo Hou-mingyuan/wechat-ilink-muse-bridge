@@ -108,6 +108,10 @@ class BindTest(unittest.TestCase):
         ilink.SEND_LEDGER_FILE = os.path.join(DATA_DIR, "send_ledger.json")
         ilink.SEND_LEDGER_LOCK_FILE = os.path.join(DATA_DIR, "send_ledger.lock")
         ilink.SEND_AUDIT_FILE = os.path.join(DATA_DIR, "send_audit.jsonl")
+        ilink.SEND_APP_ERROR_STREAK_FILE = os.path.join(
+            DATA_DIR, "send_app_error_streak.json")
+        ilink.DOWNLINK_DEAD_STATE_FILE = os.path.join(
+            DATA_DIR, "downlink_dead.json")
         ilink.TOKEN_STALE_FILE = os.path.join(DATA_DIR, "token_stale.json")
         ilink.DELIVERY_PENDING_FILE = os.path.join(
             DATA_DIR, "delivery_pending.json")
@@ -124,6 +128,54 @@ class BindTest(unittest.TestCase):
 
     def _restore(self):
         ilink.api = self._orig_api
+
+    def _read_audit(self):
+        if not os.path.exists(ilink.SEND_AUDIT_FILE):
+            return []
+        with open(ilink.SEND_AUDIT_FILE) as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_welcome_bubbles_are_audited(self):
+        # Issue #23: the welcome path used to leave no audit row, so a
+        # failed bubble was invisible — only BIND_WELCOME_FAILED with
+        # no detail. Every bubble is now audited like any other send.
+        self.api.payloads = [{
+            "msgs": [make_msg(11, "owner-1", "ctx-A")],
+            "get_updates_buf": "BUF-2",
+        }]
+        code, out = run_bind()
+        self.assertEqual(code, 0)
+        rows = self._read_audit()
+        self.assertEqual(len(rows), len(ilink.WELCOME_MESSAGES))
+        client_ids = []
+        for row in rows:
+            self.assertEqual(row["direction"], "send")
+            self.assertEqual(row["result"], "ok")
+            self.assertEqual(row["to"], "owner-1")
+            self.assertIn("elapsed_ms", row)
+            client_ids.append(row["client_id"])
+        self.assertEqual(len(set(client_ids)), len(client_ids))
+        self.assertTrue(all(c.startswith("muse-wechat-bind-")
+                            for c in client_ids))
+
+    def test_welcome_failure_is_audited(self):
+        # Issue #23 (Yena1497): BIND_WELCOME_FAILED left nothing in
+        # the audit log to inspect. The failed bubble now has an
+        # app_error row; the bubble before it stays ok.
+        self.api.payloads = [{
+            "msgs": [make_msg(7, "owner-1")],
+            "get_updates_buf": "BUF-2",
+        }]
+        self.api.send_fail_at = 1  # second bubble fails at the app layer
+        code, out = run_bind()
+        self.assertEqual(code, 1)
+        self.assertIn("BIND_WELCOME_FAILED:2", out)
+        rows = self._read_audit()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["result"], "ok")
+        self.assertEqual(rows[1]["result"], "app_error")
+        self.assertEqual(rows[1]["direction"], "send")
+        self.assertEqual(rows[1]["to"], "owner-1")
 
     def test_first_sender_binds_and_gets_three_welcomes(self):
         self.api.payloads = [{

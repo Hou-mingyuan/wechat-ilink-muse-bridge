@@ -61,8 +61,9 @@
 - **交付语义：至少一次（at-least-once）**。poll 是两段式的：`ilink.py
   poll` 只拉取、不推进游标不记去重 ID；脚本把批次原子落盘后才调
   `ilink.py commit` 提交。任何一步崩溃，消息都会在下一轮被重新拉到
-  ——可能重复回复，但绝不静默丢失。配套的防线：超时回收只在待处理
-  队列为空时进行（不会覆盖新批次）；poll 输出为空/非法 JSON 一律按
+  ——可能重复回复，但绝不静默丢失。配套的防线：超时回收无条件进行，
+  pending 非空时把卡死批次的 msgs 合并到 pending 前面（按 message_id
+  去重、原子写），不会覆盖新批次也不会死锁；poll 输出为空/非法 JSON 一律按
   轮询故障处理（进程硬崩溃也会进告警状态机，而不是被当成"没有新
   消息"）。
 
@@ -76,7 +77,7 @@
   动脑任务打印 `DUE:<task>` 由 agent 执行，执行完调
   `--mark-done <task>` 更新时间戳。单实例 flock 锁与 `--mark-done`
   共用一把；flock 不可用时明确报错退出，绝不无锁运行。
-- **pending 无人认领看门狗（`ilink-pending-watchdog.sh`，由分发器每 5 分钟调用）**：pending 非空、无人认领（无 processing 文件）、最旧批次
+- **pending 无人认领看门狗（`ilink-pending-watchdog.sh`，由分发器每 5 分钟调用）**：pending 非空、无人认领（无 processing 文件，或 processing 已 stale）、最旧批次
   落地超 5 分钟时告警 `PENDING_UNCLAIMED`，同一批次首报一次、每小时
   复报一次；队列排空或有人认领后清状态。损坏的 pending 文件不归它
   管（hook 会隔离并打 `PENDING_CORRUPT`，`health` 对隔离文件判 BAD）。

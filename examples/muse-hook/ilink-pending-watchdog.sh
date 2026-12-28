@@ -13,8 +13,9 @@
 # stuck_alert 只管"认领了但没干完"（processing 超 10 分钟被回收才记
 # 起点），"压根没人认领"这个情况本身没人报。本脚本补这个口子。
 #
-# 判定：pending 非空、无 processing 文件（没人认领）、最旧批次落地
-# 超过 5 分钟 -> 告警。同一批次首报一次，仍卡着每小时复报一次；
+# 判定：pending 非空、无人认领（无 processing 文件，或 processing
+# 已 stale——认领的 worker 已死）、最旧批次落地超过 5 分钟 -> 告警。
+# 同一批次首报一次，仍卡着每小时复报一次；
 # 队列排空或有人认领后清状态，下次重新算。
 #
 # 年龄信号用 pending 文件的 mtime：认领用 mv，mtime 保留为落盘时间，
@@ -48,11 +49,20 @@ if [ "${COUNT:-0}" -eq 0 ]; then
   exit 0
 fi
 
-# 有人认领（processing 文件存在）-> 走 hook 的 stuck_alert 那条路，
-# 本脚本不清不报，只把本批次的告警状态清掉，防认领后还重复报
+# 有人认领（processing 文件存在且未过期）-> 走 hook 的 stuck_alert
+# 那条路，本脚本不清不报，只把本批次的告警状态清掉，防认领后还重复报。
+# processing 已 stale（ctime 超阈值且 60 秒没 touch，判据同
+# ilink-watch.sh 崩溃回收）= 认领的 worker 已死，不能再退出装没事，
+# 否则卡死批次 + pending 新批次一起永久无人报（2026-12-28 实发）。
+STALE_PROC_MIN=${ILINK_STALE_PROC_MIN:-10}
+case "$STALE_PROC_MIN" in ''|*[!0-9]*) STALE_PROC_MIN=10 ;; esac
 if [ -f "$PROC" ]; then
-  printf '{"batch":"","last_alert":0}\n' > "$WSTATE.tmp.$$" && mv "$WSTATE.tmp.$$" "$WSTATE"
-  exit 0
+  proc_mtime=$(stat -c %Y "$PROC" 2>/dev/null || echo 0)
+  if [ -z "$(find "$PROC" -cmin +"$STALE_PROC_MIN" 2>/dev/null || true)" ] \
+     || [ $((NOW - proc_mtime)) -lt 60 ]; then
+    printf '{"batch":"","last_alert":0}\n' > "$WSTATE.tmp.$$" && mv "$WSTATE.tmp.$$" "$WSTATE"
+    exit 0
+  fi
 fi
 
 MTIME=$(stat -c %Y "$PENDING" 2>/dev/null || echo "$NOW")

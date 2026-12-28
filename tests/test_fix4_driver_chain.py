@@ -565,7 +565,7 @@ class Fix4HookShellTest(unittest.TestCase):
         with open(self.runtime, "w") as f:
             f.write(RUNTIME_STUB)
         with open(WATCH_SRC) as f:
-            script = f.read().replace("-cmin +10", "-mmin +10")
+            script = f.read().replace('-cmin +"$STALE_PROC_MIN"', "-mmin +10")
         self.script = os.path.join(self.dir, "watch.sh")
         with open(self.script, "w") as f:
             f.write(script)
@@ -659,7 +659,7 @@ class Fix4HookShellTest(unittest.TestCase):
 
     # M-21: a processing file touched recently is a live worker, not a
     # dead one — even when an external `find` reports it stale. The
-    # fake find simulates the real -cmin +10 hit (ctime cannot be
+    # fake find simulates the real -cmin +"$STALE_PROC_MIN" hit (ctime cannot be
     # backdated in a test); the guard must still refuse the recycle.
     def test_recently_touched_processing_not_recycled(self):
         bindir = os.path.join(self.dir, "bin")

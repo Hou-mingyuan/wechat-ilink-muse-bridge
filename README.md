@@ -207,6 +207,16 @@ home 备份恢复并拉起服务，服务 inactive 就 start；pending 积压
 编辑过的副本——`/etc` 不随 VM 替换保留，丢了靠 keeper / cron
 锚点从备份恢复。
 
+**systemd 出网注意**：systemd 服务不继承 agent shell 的代理环境，
+daemon 须直连出网；若轮询一直报
+`POLL_ERROR:<urlopen error [SSL: WRONG_VERSION_NUMBER] wrong version number>`，
+而同机 hook 与手动命令轮询正常，就是代理环境没进 unit。两条路：
+unit 里显式写免密代理的环境变量（`Environment=https_proxy=http://<免密代理地址>`，
+http/https 大小写四行；带密码的代理地址绝不能写进 unit），或改由
+agent shell 拉起 daemon（nohup 后台进程）+ 分发器每轮幂等启动器保活
+（见 issue #25；`ilink-daemon-off` 可暂停 keeper 恢复 systemd unit，
+避免两套打架）。
+
 细节见 `examples/muse-hook/README.md` 与 `AGENTS.md` §2、§2.5、§4。
 
 ## 快速开始

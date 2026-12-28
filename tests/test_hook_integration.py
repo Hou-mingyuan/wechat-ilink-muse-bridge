@@ -9,7 +9,8 @@ ilink.py, pinning the two-phase poll contract end to end:
     there is nothing to wake the worker for)
   * a failing commit leaves the queue intact (never lost, never
     overwritten — the batch will simply be re-fetched next round)
-  * stale-claim recycling never overwrites a non-empty pending queue
+  * stale-claim recycling merges into a non-empty pending queue
+    (stale batch first, deduped by message_id) instead of deadlocking
   * a hard crash (empty poll output) is a poll failure, not silence
   * a corrupt pending queue is quarantined (PENDING_CORRUPT), never
     silently treated as empty; a valid empty one stays quiet
@@ -19,7 +20,7 @@ ilink.py, pinning the two-phase poll contract end to end:
     queued exactly once and the cursor ends up advanced
 
 The script is copied into the sandbox with ONE test-only substitution:
-`-cmin +10` becomes `-mmin +10` so `touch -d` can age queue files
+`-cmin +"$STALE_PROC_MIN"` becomes `-mmin +10` so `touch -d` can age queue files
 (ctime cannot be backdated). The logic under test is unchanged.
 
     python3 -m unittest discover -s tests -v
@@ -106,7 +107,7 @@ class HookIntegrationTest(unittest.TestCase):
         with open(self.runtime, "w") as f:
             f.write(RUNTIME_STUB)
         with open(SCRIPT_SRC) as f:
-            script = f.read().replace("-cmin +10", "-mmin +10")
+            script = f.read().replace('-cmin +"$STALE_PROC_MIN"', "-mmin +10")
         self.script = os.path.join(self.dir, "watch.sh")
         with open(self.script, "w") as f:
             f.write(script)
@@ -174,7 +175,13 @@ class HookIntegrationTest(unittest.TestCase):
         with open(os.path.join(self.bridge, "poll.log")) as f:
             self.assertIn("COMMIT_FAILED", f.read())
 
-    def test_recycling_never_overwrites_pending(self):
+    def test_recycling_merges_into_nonempty_pending(self):
+        # Regression (2026-12-28): a worker died holding processing
+        # while a newer batch landed in pending. The old recovery
+        # only recycled into an EMPTY pending, so the stale batch
+        # was never recycled and the new batch was never claimed
+        # (claiming would overwrite processing) — permanent deadlock.
+        # Recovery must merge: stale msgs first, then pending's.
         proc = os.path.join(self.state, "ilink-processing.json")
         with open(proc, "w") as f:
             json.dump({"msgs": [{"message_id": 1}]}, f)
@@ -182,9 +189,45 @@ class HookIntegrationTest(unittest.TestCase):
         pend_path = os.path.join(self.state, "ilink-pending.json")
         with open(pend_path, "w") as f:
             json.dump({"msgs": [{"message_id": 2}]}, f)
+        calls = self.run_hook(EMPTY)
+        self.assertEqual(self.pending(),
+                         {"msgs": [{"message_id": 1}, {"message_id": 2}]})
+        self.assertFalse(os.path.exists(proc))
+        self.assertIn("recovered stale processing", calls)
+        self.assertIn("WAKE pending_wechat_messages", calls)
+        self.assertEqual(os.stat(pend_path).st_mode & 0o777, 0o600)
+
+    def test_recycling_merge_dedupes_by_message_id(self):
+        proc = os.path.join(self.state, "ilink-processing.json")
+        with open(proc, "w") as f:
+            json.dump({"msgs": [{"message_id": 1}, {"message_id": 2}]}, f)
+        subprocess.run(["touch", "-d", "15 minutes ago", proc], check=True)
+        pend_path = os.path.join(self.state, "ilink-pending.json")
+        with open(pend_path, "w") as f:
+            json.dump({"msgs": [{"message_id": 2}, {"message_id": 3}]}, f)
         self.run_hook(EMPTY)
+        self.assertEqual(
+            [m["message_id"] for m in self.pending()["msgs"]], [1, 2, 3])
+        self.assertFalse(os.path.exists(proc))
+
+    def test_recycling_corrupt_processing_quarantined(self):
+        # A corrupt stale processing must not block the pending batch
+        # forever nor be silently overwritten by the next claim:
+        # quarantine it (preserved for manual recovery) and wake.
+        proc = os.path.join(self.state, "ilink-processing.json")
+        with open(proc, "w") as f:
+            f.write("{not json")
+        subprocess.run(["touch", "-d", "15 minutes ago", proc], check=True)
+        pend_path = os.path.join(self.state, "ilink-pending.json")
+        with open(pend_path, "w") as f:
+            json.dump({"msgs": [{"message_id": 2}]}, f)
+        calls = self.run_hook(EMPTY)
         self.assertEqual(self.pending(), {"msgs": [{"message_id": 2}]})
-        self.assertTrue(os.path.exists(proc))  # deferred, not moved
+        self.assertFalse(os.path.exists(proc))
+        quarantined = [n for n in os.listdir(self.state)
+                       if n.startswith("ilink-processing.json.corrupt-")]
+        self.assertEqual(len(quarantined), 1)
+        self.assertIn("WAKE pending_wechat_messages", calls)
 
     def test_crash_output_is_a_poll_failure(self):
         self.run_hook("")

@@ -118,6 +118,9 @@ SEND_LEDGER_INTENT_TTL = 7 * 86400  # unconfirmed intent entries are kept 7 days
 SEND_LEDGER_SENT_TTL = 30 * 86400  # confirmed sent entries are kept 30 days: a late retry of the same key must still see SEND_ALREADY_SENT instead of re-sending
 SEND_LEDGER_UNKNOWN_TTL = 30 * 86400  # 'unknown' entries (sent but never confirmed, or an expired intent whose client_id was reused) are kept 30 days, aligned with sent: inside the window a retry reuses the client_id, past it a fresh one is issued like an expired sent entry (review 2026-12-15, round 4, H-06)
 LEDGER_CORRUPT_STATE_FILE = os.path.join(BRIDGE, "ledger_corrupt.json")  # health writes this status bit while the send ledger is corrupt, so the hook/keeper alert chain can see it without parsing health output (round 4, M-13); removed once the ledger loads cleanly again
+SEND_APP_ERROR_STREAK_FILE = os.path.join(BRIDGE, "send_app_error_streak.json")  # consecutive app_error audit rows across send invocations (each ilink.py send is its own process); written by _audit_send, never a correctness gate for sending
+DOWNLINK_DEAD_STATE_FILE = os.path.join(BRIDGE, "downlink_dead.json")  # alert marker the hook watches while consecutive app_error is at threshold — same shape as LEDGER_CORRUPT_STATE_FILE (issue #23); removed on the next ok
+SEND_APP_ERROR_ALERT_THRESHOLD = 5  # consecutive app_error rows before the downlink is treated as dead and the owner is alerted once
 DELIVERY_PENDING_FILE = os.path.join(BRIDGE, "delivery_pending.json")  # message_id -> {to, client_id, at, kind}: sent, echo not yet seen
 DELIVERY_PENDING_LOCK_FILE = os.path.join(BRIDGE, "delivery_pending.lock")  # inter-process lock for delivery_pending read-modify-write (round 4, M-12)
 DELIVERY_ECHO_TIMEOUT = 120  # seconds without an echo before a sent message is reported no_echo
@@ -1052,7 +1055,7 @@ def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
 # release — a forgotten bump makes every deployment report itself
 # outdated forever, since the check compares this constant with the
 # latest release tag.
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 # iLink protocol channel version, following upstream
 # @tencent-weixin/openclaw-weixin 2.4.10 (2026-10-11). Upstream sends
 # its own package version here; this bridge used to hardcode "1.0.2"
@@ -1711,13 +1714,18 @@ UPDATE_MANIFEST_FILE = os.path.join(BRIDGE, "update_manifest.json")
 UPDATE_BACKUP_KEEP = 10  # .bak-* files kept per target; older pruned
 
 
-def _release_sha256(head, filename):
+_RELEASE_UNSET = object()
+
+
+def _release_sha256(head, filename, release=_RELEASE_UNSET):
     """Return the <filename> sha256 published in the release notes
     for <head>, or None when the notes carry none. Same parsing as
     _release_ilink_sha256 (case-insensitive label, last match wins),
     reused so hook scripts and AGENTS.md get the same hash check as
-    ilink.py (review 2026-12-15, H-13)."""
-    rel = _github_get_json(f"{UPDATE_RELEASE_URL}/{head}")
+    ilink.py (review 2026-12-15, H-13). When <release> is provided
+    (including None), use it directly instead of re-fetching."""
+    rel = (_github_get_json(f"{UPDATE_RELEASE_URL}/{head}")
+           if release is _RELEASE_UNSET else release)
     body = (rel or {}).get("body") or ""
     found = re.findall(re.escape(filename) + r"\s+sha256:\s*([0-9a-fA-F]{64})",
                        body, re.IGNORECASE)
@@ -1726,7 +1734,7 @@ def _release_sha256(head, filename):
     return None
 
 
-def _release_ilink_sha256(head):
+def _release_ilink_sha256(head, release=_RELEASE_UNSET):
     """Return the ilink.py sha256 published in the release notes for
     <head>, or None when the notes carry none. The notes are the only
     channel: the compare API lists changed files but no hashes. A
@@ -1735,7 +1743,7 @@ def _release_ilink_sha256(head):
     the LAST one wins — the release-notes template puts the current
     version's hash last, so an older hash quoted earlier in a
     changelog must not shadow it."""
-    return _release_sha256(head, "ilink.py")
+    return _release_sha256(head, "ilink.py", release=release)
 HOOK_SCRIPT_FILES = ("ilink-watch.sh", "ilink-warm-wait.sh",
                      "ilink-dispatch.sh", "ilink-keeper.sh",
                      "ilink-pending-watchdog.sh")
@@ -1743,10 +1751,13 @@ HOOK_SCRIPT_FILES = ("ilink-watch.sh", "ilink-warm-wait.sh",
 # 30 minutes means ~360 missed runs — a near-zero false-positive
 # signal, checked by a 15-minute cron.
 WATCHDOG_MAX_AGE_MINS = 30
-# Typing-ticket warmup: cached tickets live 9 minutes (540s). A warmup
-# run refreshes a ticket only once it is older than 7 minutes, so a
-# 5-minute cron never double-refreshes inside the TTL.
-WARM_TYPING_MIN_AGE_SECS = 420
+# Typing-ticket warmup: cached tickets live 9 minutes (540s), and the
+# 2-minute dispatcher with a 300s interval runs warm-typing every 6
+# minutes (360s). Refreshing once a ticket is older than 2.5 minutes
+# (150s) guarantees 150 + 360 = 510s < 540s, closing the 3-minute
+# expiry blind spot while still skipping redundant back-to-back calls
+# within 2.5 minutes.
+WARM_TYPING_MIN_AGE_SECS = 150
 # Hybrid poll daemon (`ilink.py daemon`): the daemon owns long-polling
 # and landing batches; the hook keeps wake/alert/self-check. The daemon
 # writes its own heartbeat (mtime) and a status JSON into the hook
@@ -1764,6 +1775,9 @@ DAEMON_LOCK_WEDGED_SECS = 120  # hook: driver lock held this long with no
 DAEMON_STATUS_MAX_AGE_SECS = 120  # hook: daemon status older than this
 # is stale/unknown, never acted on (fix4 M-17)
 DAEMON_PENDING_WAIT_SECS = 2  # poll pause while a batch sits unclaimed
+STALE_PROCESSING_SECS = 600  # recycle ilink-processing.json after 10 min without completion
+STALE_PROCESSING_TOUCH_GRACE_SECS = 60  # never recycle a processing file touched within 60s
+DAEMON_STUCK_RECYCLED_NAME = "ilink-stuck-recycled"  # marker for hook to record stuck_since
 DAEMON_TOKEN_EXPIRED_SLEEP_SECS = 60  # wait between rounds when logged out
 DAEMON_TOKEN_STALE_SLEEP_SECS = 10  # wait between rounds inside the -14 backoff window
 DAEMON_POLL_ERROR_BACKOFF_MAX_SECS = 30
@@ -2061,7 +2075,16 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
         # not bumped to the tag refuses to install.
         print("UPDATE_FAILED:verify:version_mismatch")
         return 1
-    published_hash = _release_ilink_sha256(head)
+    release_meta = _github_get_json(f"{UPDATE_RELEASE_URL}/{head}")
+    if release_meta is None:
+        # The release metadata could not be fetched at all (network
+        # down, proxy missing, API rate-limited): say so instead of
+        # hash_missing, which means "fetched the notes but they carry
+        # no hash". Conflating the two sent #29 down the wrong path
+        # (the notes did publish a hash; the fetch had failed).
+        print("UPDATE_FAILED:verify:release_fetch_failed")
+        return 1
+    published_hash = _release_ilink_sha256(head, release=release_meta)
     if not published_hash:
         # Mandatory since round 3: a release that does not publish a
         # hash refuses to install. Our release process always prints
@@ -2166,7 +2189,7 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
     for kind, target, content in plan:
         if kind in HOOK_SCRIPT_FILES or kind == "AGENTS.md.new":
             label = kind if kind in HOOK_SCRIPT_FILES else "AGENTS.md"
-            expected = _release_sha256(head, label)
+            expected = _release_sha256(head, label, release=release_meta)
             if expected is None:
                 print(f"WARNING: no {label} sha256 published in the "
                       "release notes; installing unverified against "
@@ -2877,18 +2900,29 @@ def _release_bind_lock(lock):
 
 def _send_welcome_segment(to_user_id, context_token, text, token, client_id):
     """Send one welcome bubble. Network failures retry once with the SAME
-    client_id (same rule as cmd_send); application failures do not retry."""
+    client_id (same rule as cmd_send); application failures do not retry.
+    Every attempt is audited like any other send (issue #23: the welcome
+    path used to leave no audit row, so a failed bubble was invisible —
+    the reporter could only see BIND_WELCOME_FAILED with no detail).
+    Network exceptions are audited per attempt, like
+    _send_with_network_retry does for the four send commands."""
     for attempt in (1, 2):
         try:
+            t0 = time.time()
             data = _send_raw(to_user_id, context_token, text, token,
                              client_id=client_id)
         except Exception as e:
+            _audit_send("send", to_user_id, client_id, "exception",
+                        error=type(e).__name__, attempt=attempt)
             if attempt == 1:
                 time.sleep(1)
                 continue
             print(f"BIND_SEND_ERROR:{e}", file=sys.stderr, flush=True)
             return False, None
         outcome = _classify_send_response(data, require_message_id=True)
+        _audit_send("send", to_user_id, client_id, outcome,
+                    elapsed_ms=int((time.time() - t0) * 1000),
+                    attempt=attempt)
         if outcome == "ok":
             # The server accepted the bubble: clear the stale marker
             # here (round 4, L-07) — the caller must not have to.
@@ -3952,6 +3986,12 @@ def _audit_send(direction, to_user_id, client_id, result, error=None,
             os.chmod(SEND_AUDIT_FILE, 0o600)
         except Exception:
             pass
+        # Consecutive app_error tracking (issue #23): updated here so
+        # every send path (send/proactive/media/welcome) feeds the
+        # same streak without each caller wiring it up. Placed before
+        # the trim below because the trim's early return on a read
+        # failure must not skip the streak update.
+        _note_send_outcome(result)
         # Trim race (round 4, L-06): this read-then-rewrite trim runs
         # without a lock, so concurrent writers can lose each other's
         # rows. That is accepted and documented: the audit log is
@@ -4255,6 +4295,75 @@ def _clear_ledger_corrupt():
         pass
 
 
+def _load_app_error_streak():
+    """Consecutive app_error count from the streak file. Fail-open
+    like _load_delivery_pending: a damaged file reads as 0 instead of
+    aborting a send — a lost count only delays the alert."""
+    try:
+        with open(SEND_APP_ERROR_STREAK_FILE) as f:
+            data = json.load(f)
+        n = int(data.get("consecutive", 0)) if isinstance(data, dict) else 0
+        return max(0, n)
+    except (FileNotFoundError, ValueError, OSError, TypeError):
+        return 0
+
+
+def _note_downlink_dead(consecutive):
+    """Set the downlink-dead alert marker (issue #23): the hook's
+    alert chain watches this file, same shape as
+    _note_ledger_corrupt. Only written when the marker does not
+    already exist, so `since` stays the first time the threshold
+    was reached. Best-effort."""
+    try:
+        if not os.path.exists(DOWNLINK_DEAD_STATE_FILE):
+            _atomic_write(DOWNLINK_DEAD_STATE_FILE,
+                          lambda f: json.dump(
+                              {"since": int(time.time()),
+                               "consecutive": consecutive}, f))
+    except Exception:
+        pass
+
+
+def _clear_downlink_dead():
+    """Clear the downlink-dead alert marker once a send succeeds
+    again (issue #23). Best-effort."""
+    try:
+        os.remove(DOWNLINK_DEAD_STATE_FILE)
+    except OSError:
+        pass
+
+
+def _note_send_outcome(result):
+    """Track consecutive app_error audit rows across send invocations
+    (issue #23: two reporters hit ret=0 silent drops and the bridge
+    only logged one app_error row per failed send, so the owner never
+    learned the downlink was dead). Counts audit rows, not logical
+    sends: a proactive send that fails twice (attempt 1 + tokenless
+    attempt 2) counts twice. Only app_error increments and ok resets;
+    every other result (refused, ledger_error, exception,
+    token_expired, ...) leaves the streak alone. At the threshold the
+    downlink-dead marker is set once; further failures do not
+    re-write it, and the next ok clears both the streak and the
+    marker, so the alert can fire again on a fresh streak.
+    Best-effort and never raises: a tracking failure must not change
+    the outcome of the send itself."""
+    if result not in ("app_error", "ok"):
+        return
+    try:
+        if result == "ok":
+            if os.path.exists(SEND_APP_ERROR_STREAK_FILE):
+                os.remove(SEND_APP_ERROR_STREAK_FILE)
+            _clear_downlink_dead()
+            return
+        streak = _load_app_error_streak() + 1
+        _atomic_write(SEND_APP_ERROR_STREAK_FILE,
+                      lambda f: json.dump({"consecutive": streak}, f))
+        if streak >= SEND_APP_ERROR_ALERT_THRESHOLD:
+            _note_downlink_dead(streak)
+    except Exception:
+        pass
+
+
 _ledger_lock_state = threading.local()
 
 
@@ -4439,6 +4548,8 @@ def _resolve_send_intent(key, to=None, kind=None, text_hash=None):
     now = int(time.time())
     with _send_ledger_lock():
         book = _load_send_ledger()
+        if os.path.exists(LEDGER_CORRUPT_STATE_FILE):
+            _clear_ledger_corrupt()
         ent = book.get(key)
         if ent is not None and not isinstance(ent, dict):
             _audit_send("ledger", "", None, "ledger_entry_malformed",
@@ -4530,7 +4641,10 @@ def _mark_send_ledger_sent(key, client_id, to=None, kind=None,
     (usually) save it."""
     now = int(time.time())
     with _send_ledger_lock():
-        book = _prune_send_ledger(_load_send_ledger(), now,
+        raw_book = _load_send_ledger()
+        if os.path.exists(LEDGER_CORRUPT_STATE_FILE):
+            _clear_ledger_corrupt()
+        book = _prune_send_ledger(raw_book, now,
                                   keep_unconfirmed=True)
         ent = book.get(key)
         entry = {"client_id": client_id, "at": now,
@@ -4956,13 +5070,15 @@ def cmd_warm_typing():
 
     A cached typing_ticket lives 9 minutes (540s). When it expires, the
     next inbound message pays one extra getconfig round trip (~0.5s)
-    before "typing..." can light. This command refreshes each owner's
-    ticket once it is older than WARM_TYPING_MIN_AGE_SECS (7 min), so a
-    5-minute cron keeps tickets fresh without double-refreshing inside
-    the TTL. No indicator is shown — only the cache is refreshed.
-    Owners without a context_token are skipped; one owner's failure
-    never blocks the rest. Prints WARM_TYPING_OK:<refreshed> (0 when
-    everything was already fresh)."""
+    before "typing..." can light. The 2-minute dispatcher with a 300s
+    interval runs warm-typing every 6 minutes (360s), so refreshing
+    each owner's ticket once it is older than WARM_TYPING_MIN_AGE_SECS
+    (2.5 min / 150s) keeps 150 + 360 = 510s < 540s — eliminating the
+    3-minute expiry gap while still skipping redundant back-to-back
+    calls within 2.5 min. No indicator is shown — only the cache is
+    refreshed. Owners without a context_token are skipped; one owner's
+    failure never blocks the rest. Prints WARM_TYPING_OK:<refreshed>
+    (0 when everything was already fresh)."""
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -5242,6 +5358,73 @@ def _daemon_queue_count(state_dir):
         return 0
 
 
+def _daemon_recycle_stale_processing(state_dir, now=None):
+    """Hybrid-mode crash recovery for ilink-processing.json.
+
+    While the daemon holds the driver lock, ilink-watch.sh refuses to
+    recycle a stale processing file (fix4 H-08) so it cannot race
+    daemon batch landing. The daemon owns the lock, so it performs the
+    same recycle check here: require ctime > STALE_PROCESSING_SECS (10m)
+    and mtime >= STALE_PROCESSING_TOUCH_GRACE_SECS (60s, live worker
+    touch guard), and never overwrite a non-empty pending queue. Writes
+    DAEMON_STUCK_RECYCLED_NAME so the hook (sole writer of
+    alert-state.json) can record stuck_since and emit stuck_alert."""
+    proc = os.path.join(state_dir, "ilink-processing.json")
+    pending = os.path.join(state_dir, "ilink-pending.json")
+    if not os.path.exists(proc):
+        return False
+    if _daemon_queue_count(state_dir) > 0:
+        return False
+    try:
+        st = os.stat(proc)
+    except OSError:
+        return False
+    now_s = time.time() if now is None else float(now)
+    if (now_s - st.st_ctime) <= STALE_PROCESSING_SECS:
+        return False
+    if (now_s - st.st_mtime) < STALE_PROCESSING_TOUCH_GRACE_SECS:
+        return False
+    if not os.path.exists(pending):
+        try:
+            os.link(proc, pending)
+        except (FileExistsError, FileNotFoundError):
+            return False
+        except OSError:
+            if os.path.exists(pending):
+                return False
+            try:
+                os.replace(proc, pending)
+            except OSError:
+                return False
+        else:
+            try:
+                os.unlink(proc)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                try:
+                    os.unlink(pending)
+                except OSError:
+                    pass
+                return False
+    else:
+        if _daemon_queue_count(state_dir) > 0:
+            return False
+        try:
+            os.replace(proc, pending)
+        except OSError:
+            return False
+    _daemon_log(state_dir, "recovered stale processing file to pending")
+    try:
+        _atomic_write(
+            os.path.join(state_dir, DAEMON_STUCK_RECYCLED_NAME),
+            lambda f: f.write(str(max(1, int(now_s) - STALE_PROCESSING_SECS))),
+        )
+    except OSError:
+        pass
+    return True
+
+
 def _daemon_commit_pending_age(state_dir):
     """Age in seconds of the staged commit payload, or None when there
     is no staging file (or its mtime is unreadable)."""
@@ -5517,6 +5700,8 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
                 break
             _daemon_touch_heartbeat(state_dir)
             pending_n = _daemon_queue_count(state_dir)
+            if pending_n == 0 and _daemon_recycle_stale_processing(state_dir):
+                pending_n = _daemon_queue_count(state_dir)
             if pending_n > 0:
                 # A failed commit from the previous round leaves its
                 # payload staged while the batch sits unclaimed; the

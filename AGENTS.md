@@ -468,6 +468,13 @@ claim was wrong for these locks).
   start the service + the keeper cron; the hook yields automatically.
   Rollback is just `systemctl stop ilink-daemon` + remove the keeper
   cron — the hook resumes polling on its next run (lock free).
+  A systemd service does not inherit the agent shell's proxy
+  environment: if polling fails with SSL WRONG_VERSION_NUMBER while
+  hooks and manual commands poll fine on the same machine, add
+  no-auth proxy variables to the unit (never an authenticated proxy
+  URL — the password must not land in a unit file), or start the
+  daemon from the agent shell with the dispatcher keeping it alive
+  (issue #25).
 - Keeper (`examples/muse-hook/ilink-keeper.sh`, run by the dispatcher
   every round):
   (a) restores a missing unit from the home backup and starts an

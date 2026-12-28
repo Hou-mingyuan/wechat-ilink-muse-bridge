@@ -281,6 +281,39 @@ class Fix4UpdateTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("UPDATE_OK:v1.3.0", out)
 
+    # -- #29: release fetch failure is not hash_missing --------------
+    def test_update_release_fetch_failure_reports_distinct_error(self):
+        # #29: the reporter hit hash_missing, but the notes did publish
+        # a hash — the release-metadata fetch itself had failed
+        # (_github_get_json returns None on any failure). A failed
+        # fetch must say so, and must not touch the installed file.
+        def fake_json_release_down(url):
+            if "/releases/tags/" in url:
+                return None
+            return fake_get_json(url)
+        ilink._github_get_json = fake_json_release_down
+        code, out = self.run_update("v1.3.0", script_path=self.script)
+        self.assertEqual(code, 1)
+        self.assertIn("UPDATE_FAILED:verify:release_fetch_failed", out)
+        self.assertNotIn("hash_missing", out)
+        self.assertEqual(self.read(self.script), OLD_ILINK)
+        self.assertFalse(os.path.exists(self.script + ".bak-v1.3.0"))
+
+    def test_update_notes_without_hash_still_reports_hash_missing(self):
+        # The fetch succeeded but the notes carry no ilink.py hash:
+        # still hash_missing (the mandatory check since round 3).
+        old_body = RELEASE_NOTES["body"]
+        RELEASE_NOTES["body"] = "Release 1.3.0\n\nNo hash line here.\n"
+        try:
+            code, out = self.run_update("v1.3.0", script_path=self.script)
+        finally:
+            RELEASE_NOTES["body"] = old_body
+        self.assertEqual(code, 1)
+        self.assertIn("UPDATE_FAILED:verify:hash_missing", out)
+        self.assertNotIn("release_fetch_failed", out)
+        self.assertEqual(self.read(self.script), OLD_ILINK)
+        self.assertFalse(os.path.exists(self.script + ".bak-v1.3.0"))
+
     # -- M-37: compare unavailable -> direct AGENTS.md diff ------------
     def test_compare_down_contract_changed(self):
         ilink._github_get_json = fake_get_json_compare_down

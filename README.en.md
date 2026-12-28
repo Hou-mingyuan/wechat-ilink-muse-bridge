@@ -256,6 +256,20 @@ edited copy next to the data dir — `/etc` does not survive a VM
 replacement, and a lost unit is restored from backup by the keeper /
 cron anchor.
 
+**systemd egress note**: a systemd service does not inherit the agent
+shell's proxy environment, so the daemon needs direct egress. If
+polling keeps failing with `POLL_ERROR:<urlopen error
+[SSL: WRONG_VERSION_NUMBER] wrong version number>` while hooks and
+manual commands on the same machine poll fine, the proxy environment
+never reached the unit. Two fixes: add no-auth proxy variables to the
+unit explicitly (`Environment=https_proxy=http://<no-auth proxy>`,
+all four http/https upper/lowercase lines; never put an authenticated
+proxy URL with a password in a unit file), or start the daemon from
+the agent shell instead (nohup background process) with the dispatcher
+running an idempotent starter every round to keep it alive (see issue
+#25; touch `ilink-daemon-off` to pause the keeper's systemd-unit
+restore so the two drivers don't fight).
+
 Details: `examples/muse-hook/README.md` and `AGENTS.md` §2, §2.5, §4.
 
 ## Quick start

@@ -252,6 +252,18 @@ unit が消えていたら home のバックアップから復旧して起動し
 消えるため、失った unit は keeper / cron アンカーがバックアップから
 復旧します。
 
+**systemd の egress に関する注意**：systemd サービスは agent shell
+のプロキシ環境を引き継がないため、daemon は直接 egress が必要です。
+同じマシンで hook や手動コマンドのポーリングは正常なのに、ポーリングが
+`POLL_ERROR:<urlopen error [SSL: WRONG_VERSION_NUMBER] wrong version number>`
+で失敗し続ける場合、プロキシ環境が unit に届いていません。対処は二つあります。
+unit に認証なしプロキシの環境変数を明示する（`Environment=https_proxy=http://<認証なしプロキシ>`、
+http/https の大文字・小文字 4 行。パスワード付きのプロキシ URL を unit に
+書いてはいけません）、あるいは agent shell から daemon を起動し（nohup
+バックグラウンドプロセス）、ディスパッチャーが毎ラウンド冪等な起動スクリプトで
+保活する（issue #25 参照。`ilink-daemon-off` にタッチすると keeper の
+systemd unit 復旧を止められ、二つの駆動が競合しません）。
+
 詳細は `examples/muse-hook/README.md` と `AGENTS.md` §2、§2.5、§4 を参照してください。
 
 ## クイックスタート

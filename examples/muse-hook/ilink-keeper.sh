@@ -149,12 +149,22 @@ fi
 COUNT=$(jq '[.msgs[]?] | length' "$PENDING" 2>/dev/null || echo 0)
 [ "${COUNT:-0}" -gt 0 ] 2>/dev/null || exit 0
 
-# 有人认领（processing 文件存在）-> hook 的 stuck_alert 那条路负责，
-# keeper 不报（只清掉本批次的唤醒状态，防认领后还重复报）。
+# 有人认领（processing 文件存在且未过期）-> hook 的 stuck_alert 那条路
+# 负责，keeper 不报（只清掉本批次的唤醒状态，防认领后还重复报）。
+# 但 processing 已 stale（ctime 超阈值且 60 秒没 touch，判据同
+# ilink-watch.sh 的崩溃回收）说明认领的 worker 已死：不能再当“有人
+# 在处理”退出，否则 pending 新批次和卡死批次一起永久无人管
+# （2026-12-28 实发）。stale 时继续走下面的唤醒补位。
+STALE_PROC_MIN=${ILINK_STALE_PROC_MIN:-10}
+case "$STALE_PROC_MIN" in ''|*[!0-9]*) STALE_PROC_MIN=10 ;; esac
 if [ -f "$PROC" ]; then
-  kset_s "$KSTATE_WAKE" batch ""
-  kset "$KSTATE_WAKE" last_wake 0
-  exit 0
+  proc_mtime=$(stat -c %Y "$PROC" 2>/dev/null || echo 0)
+  if [ -z "$(find "$PROC" -cmin +"$STALE_PROC_MIN" 2>/dev/null || true)" ] \
+     || [ $((NOW - proc_mtime)) -lt 60 ]; then
+    kset_s "$KSTATE_WAKE" batch ""
+    kset "$KSTATE_WAKE" last_wake 0
+    exit 0
+  fi
 fi
 
 # 守候 worker 在岗 -> 它会在数秒内自己认领，keeper 不报。
