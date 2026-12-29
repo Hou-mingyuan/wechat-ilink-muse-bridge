@@ -88,6 +88,8 @@ inside a WeChat conversation itself.
 
 ## 2. Choose a driver
 
+**Muse 部署默认走混合驱动**：`ilink.py daemon` 常驻轮询（落盘、点亮 typing、提交游标，不唤醒 worker、不回消息）+ hook 只干唤醒、告警和自检，见下文 Hybrid 驱动一节。hook-only（只用 hook 轮询）是备选，只在跑不了常驻 daemon 的环境用。
+
 **If you run inside Muse with its hook runtime available** (production
 setup): wire `examples/muse-hook/ilink-watch.sh` as a hook that runs every
 ~5 seconds. Read `examples/muse-hook/README.md` first — the script persists
@@ -306,8 +308,8 @@ for any OpenAI-compatible API (config via `LLM_API_KEY` / `LLM_BASE_URL` /
 `LLM_MODEL` env vars); replace it with your own reply logic when you need
 more (see `daemon.py`).
 
-- **Hook 与 daemon 二选一，且由共享驱动锁强制执行**（不只靠文档）：两者都会 poll 并处理同一批消息，锁文件是状态目录下的 `ilink-driver.lock`（与 `ilink.py health` 的状态目录一致，两个驱动必须指向同一个状态目录，锁才共享）。先跑起来的驱动赢，后到的安静让路：`daemon.py`（示例驱动）常驻持有该锁，启动时若 hook 心跳（`ilink-heartbeat`，hook 每轮都 touch）新鲜则直接拒绝启动（退出码 2）；hook 每轮尝试非阻塞拿同一把锁，拿不到就安静退出，不 touch 心跳、不 poll、不 wake。生产用 hook 驱动；`daemon.py` 只是示例驱动。发送账本的 key 仍是最后一道防线（同跑时多半能兜住重复投递），但锁才是防止双唤醒和白费算力的正门。
-- **Hybrid 例外（`ilink.py daemon` + hook 分工）**：hook 调度会被压住的环境可以让 daemon 与 hook 同时跑，但两人分工不同——daemon 常驻轮询、落盘、点亮 typing、提交游标（不唤醒 worker、不回消息），hook 只干唤醒 worker、告警和自检。媒体下载不在轮询里：poll 只带回描述符（`media_status` pending），daemon 落盘提交后进程内跑 fetch-media，hook 在 commit 后、wake 前跑一次；worker 读到的正常是 ready/retry_wait/failed，pending 只剩 fetch 被杀的极端角落——见上文 worker 段落，跑 fetch-media 再读。下载失败时描述符保留、状态进 retry_wait、按退避重试，5 次仍失败才变 failed 并丢描述符；下载中每 ~10 秒刷一次 daemon 心跳。daemon 的启动门禁只有锁（没有 hook 心跳门禁——hybrid 下 hook 心跳必然新鲜，旧门禁会永远拦住 daemon）；daemon 每轮写心跳 `ilink-daemon-heartbeat`（mtime）和状态 `ilink-daemon-status.json`，hook 凭心跳新鲜（<60 秒）判定 daemon 活着、跳过拉消息，凭状态文件同步 token 过期/轮询失败/恢复的告警；锁空闲时 hook 当轮接管拉消息；锁被占但心跳过期时 hook 只告警 `daemon_stale`（每小时一次），绝不接管。keeper（`examples/muse-hook/ilink-keeper.sh`，由分发器每轮调用）补最后两块：unit 丢了从 home 备份恢复并拉起，pending 积压超 60 秒、无人认领、且 hook 心跳也不新鲜时经 cron 输出告警、由主会话派 worker。常驻轮询还把每轮的解释器启动省掉了（daemon 进程内调 poll/commit/typing，hook 那侧只剩 bash）。
+- **Hook 与 daemon 二选一，且由共享驱动锁强制执行**（不只靠文档）：两者都会 poll 并处理同一批消息，锁文件是状态目录下的 `ilink-driver.lock`（与 `ilink.py health` 的状态目录一致，两个驱动必须指向同一个状态目录，锁才共享）。先跑起来的驱动赢，后到的安静让路：`daemon.py`（示例驱动）常驻持有该锁，启动时若 hook 心跳（`ilink-heartbeat`，hook 每轮都 touch）新鲜则直接拒绝启动（退出码 2）；hook 每轮尝试非阻塞拿同一把锁，拿不到就安静退出，不 touch 心跳、不 poll、不 wake。Muse 部署默认用混合驱动（`ilink.py daemon` 常驻轮询 + hook 唤醒）；`daemon.py` 只是示例驱动，不要当生产驱动用。发送账本的 key 仍是最后一道防线（同跑时多半能兜住重复投递），但锁才是防止双唤醒和白费算力的正门。
+- **Hybrid 驱动（Muse 部署默认，`ilink.py daemon` + hook 分工）**：daemon 与 hook 同时跑，但两人分工不同——daemon 常驻轮询、落盘、点亮 typing、提交游标（不唤醒 worker、不回消息），hook 只干唤醒 worker、告警和自检。hook 调度会被压住的环境（#11 的 6–30 分钟空窗）尤其需要它；只用 hook 轮询是备选。媒体下载不在轮询里：poll 只带回描述符（`media_status` pending），daemon 落盘提交后进程内跑 fetch-media，hook 在 commit 后、wake 前跑一次；worker 读到的正常是 ready/retry_wait/failed，pending 只剩 fetch 被杀的极端角落——见上文 worker 段落，跑 fetch-media 再读。下载失败时描述符保留、状态进 retry_wait、按退避重试，5 次仍失败才变 failed 并丢描述符；下载中每 ~10 秒刷一次 daemon 心跳。daemon 的启动门禁只有锁（没有 hook 心跳门禁——hybrid 下 hook 心跳必然新鲜，旧门禁会永远拦住 daemon）；daemon 每轮写心跳 `ilink-daemon-heartbeat`（mtime）和状态 `ilink-daemon-status.json`，hook 凭心跳新鲜（<60 秒）判定 daemon 活着、跳过拉消息，凭状态文件同步 token 过期/轮询失败/恢复的告警；锁空闲时 hook 当轮接管拉消息；锁被占但心跳过期时 hook 只告警 `daemon_stale`（每小时一次），绝不接管。keeper（`examples/muse-hook/ilink-keeper.sh`，由分发器每轮调用）补最后两块：unit 丢了从 home 备份恢复并拉起，pending 积压超 60 秒、无人认领、且 hook 心跳也不新鲜时经 cron 输出告警、由主会话派 worker。常驻轮询还把每轮的解释器启动省掉了（daemon 进程内调 poll/commit/typing，hook 那侧只剩 bash）。
 
 ### 2.5 Maintenance tasks: one dispatcher
 
